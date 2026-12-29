@@ -191,7 +191,10 @@ def _perform_get(url: str, headers: dict[str, str], proxy: Optional[str]) -> Pro
 
 
 def _normalize_plan_type(plan_type: str, workspace_plan_type: str) -> str:
-    plans = (plan_type.strip().lower(), workspace_plan_type.strip().lower())
+    plans = (
+        str(plan_type or "").strip().lower(),
+        str(workspace_plan_type or "").strip().lower(),
+    )
     raw = " ".join(plans).strip()
     if not raw:
         return "unknown"

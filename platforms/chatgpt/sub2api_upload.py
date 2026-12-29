@@ -189,6 +189,9 @@ def _resolve_plan_type(
     ]
     if SELF_SERVE_BUSINESS_PROLITE in normalized:
         return SELF_SERVE_BUSINESS_PROLITE
+    for plan_type in normalized:
+        if plan_type != "free":
+            return plan_type
     return normalized[0] if normalized else "free"
 
 
