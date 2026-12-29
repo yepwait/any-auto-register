@@ -167,6 +167,48 @@ class Sub2ApiPlanTypeTests(unittest.TestCase):
             "self_serve_business_prolite",
         )
 
+    def test_payload_prefers_team_over_historical_free(self):
+        accounts = [
+            _PlanAccount(
+                id_plan="free",
+                extra={
+                    "plus_check": {"plan": "free"},
+                    "chatgpt_team": {"plan_type": "team"},
+                },
+            ),
+            _PlanAccount(
+                id_plan="free",
+                extra={
+                    "plus_check": {"plan": "free"},
+                    "chatgpt_local": {"subscription": {"plan": "team"}},
+                },
+            ),
+            _PlanAccount(
+                id_plan="team",
+                extra={"plus_check": {"plan": "free"}},
+            ),
+        ]
+        for index, account in enumerate(accounts):
+            with self.subTest(index=index):
+                payload = _build_sub2api_account_payload(account, group_ids=[2])
+                self.assertEqual(payload["credentials"]["plan_type"], "team")
+
+    def test_payload_preserves_business_prolite_with_historical_free_and_team(self):
+        account = _PlanAccount(
+            id_plan="self_serve_business_prolite",
+            extra={
+                "plus_check": {"plan": "free"},
+                "chatgpt_local": {"subscription": {"plan": "team"}},
+            },
+        )
+
+        payload = _build_sub2api_account_payload(account, group_ids=[2])
+
+        self.assertEqual(
+            payload["credentials"]["plan_type"],
+            "self_serve_business_prolite",
+        )
+
     def test_payload_normalizes_other_plan_types(self):
         cases = [
             ("team", "team"),
@@ -221,6 +263,10 @@ class Sub2ApiUploadTests(unittest.TestCase):
             )
 
         self.assertTrue(ok)
+        put_mock.assert_called_once()
+        self.assertTrue(
+            put_mock.call_args.args[0].endswith("/api/v1/admin/accounts/848")
+        )
         body = put_mock.call_args.kwargs["json"]
         self.assertEqual(
             body["credentials"]["plan_type"],

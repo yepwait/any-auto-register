@@ -301,6 +301,19 @@ class PlanTypeRecognitionTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_normalize_plan_type_handles_none_inputs(self):
+        cases = [
+            (None, None, "unknown"),
+            (None, "team", "team"),
+            ("plus", None, "plus"),
+        ]
+        for plan_type, workspace_plan_type, expected in cases:
+            with self.subTest(plan_type=plan_type, workspace_plan_type=workspace_plan_type):
+                self.assertEqual(
+                    _normalize_plan_type(plan_type, workspace_plan_type),
+                    expected,
+                )
+
     def test_pick_active_workspace_subscription_recognizes_business_workspace(self):
         payload = {
             "account_ordering": ["personal", "business"],
