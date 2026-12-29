@@ -44,6 +44,7 @@ def _to_codex_account(acc: AccountModel):
     a.client_id = extra.get("client_id", "app_EMoamEEZ73f0CkXaXp7hrann")
     a.cookies = extra.get("cookies", "")
     a.user_id = acc.user_id
+    a.extra = extra
     return a
 
 
