@@ -8,7 +8,10 @@ from typing import Any
 from sqlmodel import Session
 
 from core.db import AccountModel, engine
-from services.chatgpt_account_state import apply_chatgpt_status_policy
+from services.chatgpt_account_state import (
+    apply_chatgpt_status_policy,
+    apply_chatgpt_status_upgrade,
+)
 
 CPA_SYNC_NAME = "cpa"
 SUB2API_SYNC_NAME = "sub2api"
@@ -159,6 +162,7 @@ def build_chatgpt_sync_account(account: Any):
         account, extra, "client_id", "clientId", default="app_EMoamEEZ73f0CkXaXp7hrann"
     )
     obj.cookies = _pick_account_value(account, extra, "cookies")
+    obj.extra = extra
     return obj
 
 
@@ -284,14 +288,23 @@ def update_account_model_local_probe(
     session: Session | None = None,
     commit: bool = True,
     credential_source: Any | None = None,
+    apply_status: bool = True,
+    allow_status_downgrade: bool = True,
 ) -> dict[str, Any]:
+    from services.chatgpt_team import build_probe_workspace_patch
+
     extra = account.get_extra()
     if credential_source is not None:
         _merge_account_credentials(account, credential_source)
         extra = account.get_extra()
     extra["chatgpt_local"] = probe
+    extra.update(build_probe_workspace_patch(extra, probe))
     account.set_extra(extra)
-    apply_chatgpt_status_policy(account, local_probe=probe)
+    if apply_status:
+        if allow_status_downgrade:
+            apply_chatgpt_status_policy(account, local_probe=probe)
+        else:
+            apply_chatgpt_status_upgrade(account, local_probe=probe)
     account.updated_at = _utcnow()
     if session is not None:
         session.add(account)
@@ -399,7 +412,13 @@ def backfill_chatgpt_account_to_cpa(
 
     sync_account = build_chatgpt_sync_account(account)
     probe = probe_local_chatgpt_status(sync_account, proxy=None)
-    update_account_model_local_probe(account, probe, session=session, commit=False)
+    update_account_model_local_probe(
+        account,
+        probe,
+        session=session,
+        commit=False,
+        credential_source=sync_account,
+    )
     if not _local_probe_uploadable(probe):
         auth = probe.get("auth") if isinstance(probe.get("auth"), dict) else {}
         msg = auth.get("message") or f"本地状态不可上传: {auth.get('state') or 'unknown'}"

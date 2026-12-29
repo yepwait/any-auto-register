@@ -157,25 +157,42 @@ class ChatGPTPlatform(BasePlatform):
         a.client_id = extra.get("client_id", "app_EMoamEEZ73f0CkXaXp7hrann")
         a.cookies = extra.get("cookies", "")
         a.user_id = account.user_id
+        a.extra = extra
 
         if action_id == "probe_local_status":
             from platforms.chatgpt.status_probe import probe_local_chatgpt_status
+            from services.chatgpt_team import build_probe_workspace_patch
 
+            original_credentials = {
+                key: str(extra.get(key) or "").strip()
+                for key in (
+                    "access_token",
+                    "refresh_token",
+                    "id_token",
+                    "session_token",
+                    "client_id",
+                    "cookies",
+                )
+            }
             probe_result = probe_local_chatgpt_status(a, proxy=proxy)
             summary = (
                 f"认证={probe_result.get('auth', {}).get('state', 'unknown')}, "
                 f"订阅={probe_result.get('subscription', {}).get('plan', 'unknown')}, "
                 f"Codex={probe_result.get('codex', {}).get('state', 'unknown')}"
             )
+            patch = {"chatgpt_local": probe_result}
+            patch.update(build_probe_workspace_patch(extra, probe_result))
+            for key, previous in original_credentials.items():
+                current = str(extra.get(key) or "").strip()
+                if current and current != previous:
+                    patch[key] = current
             return {
                 "ok": True,
                 "data": {
                     "message": f"本地状态探测完成：{summary}",
                     "probe": probe_result,
                 },
-                "account_extra_patch": {
-                    "chatgpt_local": probe_result,
-                },
+                "account_extra_patch": patch,
             }
 
         if action_id == "check_plus_trial":
