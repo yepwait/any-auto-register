@@ -332,7 +332,9 @@ class Sub2ApiUploadTests(unittest.TestCase):
         put_mock.assert_called_once()
         body = put_mock.call_args.kwargs["json"]
         self.assertEqual(body["credentials"]["plan_type"], "team")
-        self.assertEqual(body["group_ids"], [2])
+        self.assertNotIn("group_ids", body)
+        self.assertNotIn("priority", body)
+        self.assertNotIn("concurrency", body)
 
     def test_missing_account_is_created(self):
         with (
@@ -363,6 +365,10 @@ class Sub2ApiUploadTests(unittest.TestCase):
         self.assertEqual(message, "上传成功")
         put_mock.assert_not_called()
         post_mock.assert_called_once()
+        body = post_mock.call_args.kwargs["json"]
+        self.assertEqual(body["group_ids"], [2])
+        self.assertEqual(body["priority"], 1)
+        self.assertEqual(body["concurrency"], 10)
 
     def test_existing_error_account_is_reset_after_credential_update(self):
         with (

@@ -414,7 +414,6 @@ def upload_to_sub2api(
         if existing:
             update_payload = {
                 "credentials": payload["credentials"],
-                "group_ids": payload["group_ids"],
             }
             random_proxy_id: int | None = None
             proxy_checked = False
