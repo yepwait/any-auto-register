@@ -35,16 +35,39 @@ _completed = _logs.c.status.in_(("success", "failed", "skipped"))
 _active = _runs.c.status.in_(("pending", "running"))
 
 
+def _timezone_aware_column(column) -> bool:
+    column_type = column.type
+    return bool(getattr(column_type, "timezone", False)) or type(column_type).__name__ == "UTCDateTime"
+
+
+def _utc_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _bind_datetime(column, value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    normalized = _utc_aware(value)
+    if _timezone_aware_column(column):
+        return normalized
+    return normalized.replace(tzinfo=None)
+
+
 def _boundary(connection: Connection, timestamp, identifier, terminal, cutoff, maximum):
     """The count limit can only widen the age window inside the retained date range."""
+    query_cutoff = _bind_datetime(timestamp, cutoff)
     if maximum:
         boundary = connection.execute(
-            select(timestamp, identifier).where(terminal, timestamp >= (cutoff or datetime.min))
+            select(timestamp, identifier).where(
+                terminal, timestamp >= (query_cutoff or _bind_datetime(timestamp, datetime.min))
+            )
             .order_by(timestamp.desc(), identifier.desc()).offset(maximum).limit(1)
         ).first()
-        if boundary is not None and (cutoff is None or boundary[0] >= cutoff):
-            return boundary
-    return (cutoff, None) if cutoff is not None else None
+        if boundary is not None and (cutoff is None or _utc_aware(boundary[0]) >= _utc_aware(cutoff)):
+            return (_bind_datetime(timestamp, boundary[0]), boundary[1])
+    return (query_cutoff, None) if query_cutoff is not None else None
 
 
 def _expired(timestamp, identifier, boundary):
@@ -80,8 +103,8 @@ def _prune_logs(connection: Connection, boundary, size: int) -> int:
     ).where(_active)).one()
     if total != dated:
         return 0
-    if oldest is not None and oldest <= boundary[0]:
-        boundary = (oldest, None)
+    if oldest is not None and _utc_aware(oldest) <= _utc_aware(boundary[0]):
+        boundary = (_bind_datetime(_logs.c.created_at, oldest), None)
     expired = _expired(_logs.c.created_at, _logs.c.id, boundary)
     ids = select(_logs.c.id).where(_completed, expired).order_by(_logs.c.created_at, _logs.c.id).limit(size)
     return connection.execute(delete(_logs).where(_logs.c.id.in_(ids))).rowcount
@@ -115,7 +138,7 @@ def prune_task_history(engine: Engine, policy: HistoryPolicy, *, protected_ids=(
     totals = {"task_runs": 0, "task_run_logs": 0, "task_logs": 0}
     if not should_continue() or not (policy.days or policy.max_runs or policy.max_logs):
         return totals
-    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=policy.days) if policy.days else None
+    cutoff = datetime.now(timezone.utc) - timedelta(days=policy.days) if policy.days else None
     runs = None
     with engine.connect() as connection:
         boundary = _boundary(connection, _runs.c.updated_at, _runs.c.id, _finished, cutoff, policy.max_runs)

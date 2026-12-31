@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import event
+from sqlalchemy import DateTime, TypeDecorator, event
 from sqlmodel import Session, select
 
 from api import tasks
@@ -44,6 +44,41 @@ def add_log(session, email, *, age, status="success"):
 def values(engine, column):
     with Session(engine) as session:
         return session.exec(select(column).order_by(column)).all()
+
+
+class UTCDateTime(TypeDecorator):
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("Datetime values must have timezone information.")
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def utc_datetime_storage(tmp_path, monkeypatch):
+    engine = db.create_db_engine(f"sqlite:///{(tmp_path / 'utc-history.db').as_posix()}")
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(tasks, "engine", engine)
+    monkeypatch.setattr(scheduler, "engine", engine)
+    monkeypatch.setattr(tasks, "_task_store", RegisterTaskStore())
+    for column in (
+        db.TaskRunModel.__table__.c.created_at,
+        db.TaskRunModel.__table__.c.updated_at,
+        db.TaskLog.__table__.c.created_at,
+    ):
+        monkeypatch.setattr(column, "type", UTCDateTime())
+    db.init_db()
+    yield engine
+    engine.dispose()
 
 
 def test_age_guard_and_unlinked_logs_preserve_active_window(storage):
@@ -254,3 +289,53 @@ def test_missing_active_start_time_protects_all_unlinked_logs(storage):
     policy = HistoryPolicy(days=0, max_runs=0, max_logs=1)
     assert not any(prune_task_history(storage, policy).values())
     assert len(values(storage, db.TaskLog.id)) == 2
+
+
+def test_strict_utc_datetime_dual_limits_and_index_plan(utc_datetime_storage):
+    with Session(utc_datetime_storage) as session:
+        add_run(session, "old-run", age=90, lines=2)
+        add_run(session, "recent-run", age=1, lines=1)
+        add_log(session, "old-log", age=90)
+        add_log(session, "recent-log", age=1)
+        session.commit()
+
+    plans = []
+    def explain(connection, cursor, statement, params, context, many):
+        if statement.startswith(("SELECT", "DELETE")):
+            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, params))
+    event.listen(utc_datetime_storage, "before_cursor_execute", explain)
+    counts = prune_task_history(
+        utc_datetime_storage, HistoryPolicy(days=30, max_runs=1, max_logs=1, batch_size=10)
+    )
+    event.remove(utc_datetime_storage, "before_cursor_execute", explain)
+
+    assert counts == {"task_runs": 1, "task_run_logs": 2, "task_logs": 1}
+    assert values(utc_datetime_storage, db.TaskRunModel.id) == ["recent-run"]
+    assert values(utc_datetime_storage, db.TaskLog.email) == ["recent-log"]
+    assert all("SCAN " not in plan and "USE TEMP B-TREE" not in plan for plan in plans), plans
+
+
+def test_strict_utc_datetime_zero_days_uses_aware_minimum(utc_datetime_storage):
+    with Session(utc_datetime_storage) as session:
+        add_run(session, "old-run", age=90, lines=1)
+        add_run(session, "newer-run", age=80, lines=1)
+        session.commit()
+
+    assert prune_task_history(
+        utc_datetime_storage, HistoryPolicy(days=0, max_runs=1, max_logs=0, batch_size=10)
+    ) == {"task_runs": 1, "task_run_logs": 1, "task_logs": 0}
+    assert values(utc_datetime_storage, db.TaskRunModel.id) == ["newer-run"]
+
+
+def test_strict_utc_datetime_active_window_protects_legacy_logs(utc_datetime_storage):
+    with Session(utc_datetime_storage) as session:
+        add_run(session, "active", status="running", age=10, lines=0)
+        add_log(session, "before-active", age=20)
+        add_log(session, "at-active", age=10)
+        add_log(session, "after-active", age=1)
+        session.commit()
+
+    assert prune_task_history(
+        utc_datetime_storage, HistoryPolicy(days=30, max_runs=0, max_logs=1, batch_size=10)
+    ) == {"task_runs": 0, "task_run_logs": 0, "task_logs": 1}
+    assert values(utc_datetime_storage, db.TaskLog.email) == ["after-active", "at-active"]
