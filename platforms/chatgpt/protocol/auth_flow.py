@@ -3109,6 +3109,10 @@ class AuthFlow(PhoneRegisterMixin):
     # ── 完整注册流程 ──
     def run_register(self, mail_provider: MailProvider) -> AuthResult:
         """执行完整注册流程"""
+        preflight = getattr(mail_provider, "preflight", None)
+        if callable(preflight):
+            preflight()
+
         # 检查网络
         if not self.check_proxy():
             logger.warning("网络预检查未通过，继续尝试注册链路以获取精确错误...")

@@ -79,6 +79,11 @@ class MailboxProviderAdapter(MailProvider):
             # 邮箱实现自己会带 [微软邮箱] 这类前缀，这里不要再包一层
             self._mailbox._log_fn = log_fn
 
+    def preflight(self) -> None:
+        check = getattr(self._mailbox, "preflight", None)
+        if self._account is None and callable(check):
+            check()
+
     def create_mailbox(self) -> str:
         account = self._mailbox.get_email()
         self._account = account

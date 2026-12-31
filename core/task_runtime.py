@@ -9,6 +9,8 @@ import time
 import os
 from typing import Any
 
+from .proxy_utils import redact_url_credentials
+
 
 class TaskInterruption(RuntimeError):
     """任务执行过程中触发的协作式中断。"""
@@ -35,6 +37,12 @@ class NonRetryableRegisterError(RuntimeError):
     再开一轮只会用同样的号源再造一个没人认领的孤号，还多花一次租号钱。
     """
 
+    retryable = False
+
+
+class FatalPoolRegisterError(NonRetryableRegisterError):
+    """邮箱源配置或可用库存阻止整轮注册。"""
+
 
 class AttemptOutcome(str, Enum):
     SUCCESS = "success"
@@ -52,6 +60,7 @@ class AttemptResult:
     # 这一轮用的身份（邮箱或手机号）。多轮重试时只有最终结果才落注册记录，
     # 所以身份要跟着结果一起交回去。
     email: str = ""
+    fatal_pool_error: bool = False
 
     @classmethod
     def success(cls) -> "AttemptResult":
@@ -59,9 +68,10 @@ class AttemptResult:
 
     @classmethod
     def failed(
-        cls, message: str, *, retryable: bool = True, email: str = ""
+        cls, message: str, *, retryable: bool = True, email: str = "", fatal_pool_error: bool = False
     ) -> "AttemptResult":
-        return cls(AttemptOutcome.FAILED, message, retryable=retryable, email=email)
+        return cls(AttemptOutcome.FAILED, redact_url_credentials(message), retryable=retryable and not fatal_pool_error,
+                   email=email, fatal_pool_error=fatal_pool_error)
 
     @classmethod
     def skipped(cls, message: str) -> "AttemptResult":
@@ -301,10 +311,27 @@ class RegisterTaskStore:
             record.updated_at = time.time()
             return sequence
 
-    def parent_task_id(self, task_id: str) -> str | None:
+    def parent_task_id(self, task_id: str, *, summary: bool = True) -> str | None:
         with self._lock:
             record = self._records.get(task_id)
-            return (record.meta.get("parent_task_id") if record else None)
+            if record is None or (not summary and record.source == "chatgpt_web_pool_register"):
+                return None
+            return record.meta.get("parent_task_id")
+
+    def prepare_history_cleanup(self, *, keep: set[str], before: float) -> set[str]:
+        """Evict idle, durable records and protect active or unflushed tasks from pruning."""
+        with self._lock:
+            for task_id, record in list(self._records.items()):
+                if task_id in keep or record.status not in ("done", "failed", "stopped"):
+                    continue
+                if record.updated_at < before:
+                    del self._records[task_id]
+            protected = set(self._records)
+            for record in self._records.values():
+                children = record.meta.get("child_task_ids")
+                if isinstance(children, list):
+                    protected.update(child for child in children if isinstance(child, str) and child)
+            return protected
 
     def log_slice(self, task_id: str, since: int = 0, limit: int = 500) -> dict[str, Any]:
         """Absolute cursors survive tail eviction and client reconnects."""
@@ -392,9 +419,9 @@ class RegisterTaskStore:
             else:
                 record.registered = max(0, int(registered))
             record.skipped = skipped
-            record.errors = list(errors)
+            record.errors = [redact_url_credentials(message) for message in errors]
             record.error_count = max(len(errors), int(error_count or 0))
-            record.error = error
+            record.error = redact_url_credentials(error) if error else ""
             record.updated_at = time.time()
 
     def snapshot(self, task_id: str, *, include_logs: bool = True) -> dict[str, Any]:
@@ -410,7 +437,7 @@ class RegisterTaskStore:
             record = self._records[task_id]
             return list(record.logs), record.status
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, keep: set[str] | None = None) -> None:
         with self._lock:
             if len(self._records) <= self.cleanup_threshold:
                 return
@@ -418,6 +445,7 @@ class RegisterTaskStore:
                 (task_id, record)
                 for task_id, record in self._records.items()
                 if record.status in ("done", "failed", "stopped")
+                and not (keep and task_id in keep)
             ]
             if len(finished) <= self.max_finished_tasks:
                 return
@@ -430,6 +458,8 @@ class RegisterTaskStore:
 __all__ = [
     "AttemptOutcome",
     "AttemptResult",
+    "FatalPoolRegisterError",
+    "NonRetryableRegisterError",
     "RegisterTaskControl",
     "RegisterTaskRecord",
     "RegisterTaskStore",

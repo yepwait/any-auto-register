@@ -149,15 +149,23 @@ def main():
             return page.get_by_role("button").filter(has_text=re.compile("^" + r"\s*".join(re.escape(char) for char in text) + "$"))
 
         page.goto(ORIGIN + "/", wait_until="networkidle")
-        card = page.locator(".ant-card").filter(has=page.get_by_text("邮箱池用量", exact=True))
+        dashboard = page.locator(".dash-pool-card").filter(has_text="邮箱池可用")
+        expect(dashboard.locator(".dash-pool-value")).to_have_text("170")
+        expect(dashboard.locator(".dash-pool-suffix")).to_have_text("/ 307")
+        expect(dashboard.locator(".dash-pool-meta")).to_contain_text("使用中 3 · 失败 2 · 禁用 2")
+        assert ("GET", "/mail-imports/snapshot", {"type": ["microsoft"], "preview_limit": ["1"]}) in fixtures.requests
+        page.screenshot(path=str(output / "dashboard-mail-pool.png"), full_page=True)
+        dashboard.get_by_role("button", name="进入邮箱池").click()
+        expect(page).to_have_url(ORIGIN + "/mail-pool")
+        card = page.locator(".ant-card").filter(has=page.get_by_text("邮箱列表", exact=True))
         metric(card, "邮箱总数", 307)
         metric(card, "已使用", 130)
         metric(card, "剩余可用", 170)
         assert not fixtures.writes
-        page.screenshot(path=str(output / "dashboard-mail-pool.png"), full_page=True)
-        passed("Dashboard displays full totals, consumption and availability without writes")
+        passed("Dashboard and mailbox list agree on pool totals and availability without writes")
 
-        select = page.get_by_role("combobox", name="邮箱池统计范围")
+        select = page.get_by_role("combobox", name="邮箱来源")
+        refresh_list = card.get_by_role("button", name="刷新邮箱列表")
         choose(select, "MailAPI URL（邮箱----mailapi_url）")
         metric(card, "邮箱总数", 102)
         metric(card, "已使用", 30)
@@ -166,11 +174,11 @@ def main():
         passed("Changing source displays only that source's server-side full statistics")
 
         fixtures.pool_mode = "failure"
-        page.get_by_role("button", name="刷新邮箱池统计").click()
+        refresh_list.click()
         expect(card.get_by_text("邮箱池统计暂不可用")).to_be_visible()
         metric(card, "邮箱总数", "—")
         fixtures.pool_mode = "normal"
-        page.get_by_role("button", name="刷新邮箱池统计").click()
+        refresh_list.click()
         metric(card, "邮箱总数", 102)
         choose(select, "Hotmail（微软号池）")
         metric(card, "邮箱总数", 0)
@@ -183,16 +191,17 @@ def main():
         metric(card, "尚未注册", 6)
         expect(card).to_contain_text("循环复用")
         fixtures.pool_mode = "file_error"
-        page.get_by_role("button", name="刷新邮箱池统计").click()
+        refresh_list.click()
         metric(card, "邮箱总数", "—")
         fixtures.pool_mode = "normal"
-        page.get_by_role("button", name="刷新邮箱池统计").click()
+        refresh_list.click()
         metric(card, "邮箱总数", 10)
         passed("AppleMail has honest registered/unregistered labels and unreadable-file state")
 
         page.set_viewport_size({"width": 430, "height": 932})
         page.goto(ORIGIN + "/", wait_until="networkidle")
-        metric(card, "邮箱总数", 307)
+        expect(dashboard.locator(".dash-pool-value")).to_have_text("170")
+        expect(dashboard.locator(".dash-pool-suffix")).to_have_text("/ 307")
         overflow = page.evaluate("({width:document.documentElement.clientWidth,scroll:document.documentElement.scrollWidth})")
         assert overflow["scroll"] <= overflow["width"] + 2, overflow
         page.screenshot(path=str(output / "dashboard-mail-pool-mobile.png"), full_page=True)
@@ -204,7 +213,7 @@ def main():
         expect(page).to_have_url(ORIGIN + "/mail-pool")
         expect(mailbox_menu).to_have_class(re.compile(r"\bant-menu-item-selected\b"))
         expect(page.get_by_role("heading", name="邮箱池", exact=True)).to_be_visible()
-        mailbox_list = page.locator(".ant-card").filter(has=page.get_by_text("邮箱列表", exact=True))
+        mailbox_list = card
         metric(mailbox_list, "邮箱总数", 307)
         expect(mailbox_list.get_by_text("preview-1@example.invalid", exact=True)).to_be_visible()
         mailbox_list.get_by_title("2", exact=True).click()
@@ -235,11 +244,10 @@ def main():
         passed("Microsoft status filters reset pagination, intersect address search and honor status precedence")
 
         fixtures.added = 200
-        refresh_list = mailbox_list.get_by_role("button", name="刷新邮箱列表")
         refresh_list.click()
         expect(mailbox_list.get_by_text("当前来源共 507 条，列表、筛选和搜索仅覆盖前 500 条。")).to_be_visible()
         fixtures.added = 0
-        list_source = page.get_by_role("combobox", name="邮箱来源")
+        list_source = select
         choose(list_source, "MailAPI URL（邮箱----mailapi_url）")
         metric(mailbox_list, "邮箱总数", 102)
         expect(mailbox_list.get_by_text("全部状态", exact=True)).to_be_visible()

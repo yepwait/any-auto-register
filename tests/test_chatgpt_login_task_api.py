@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, delete, select
 
 from core.db import AccountModel, engine
-from core.task_runtime import StopTaskRequested
+from core.task_runtime import RegisterTaskStore, StopTaskRequested
 from services.chatgpt_login import ChatGPTLoginResult
 
 
@@ -27,6 +27,7 @@ class ChatGPTLoginTaskEndpointTests(unittest.TestCase):
     def setUp(self):
         from api.tasks import router
 
+        self.enterContext(mock.patch("api.tasks._task_store", RegisterTaskStore()))
         with Session(engine) as session:
             session.exec(delete(AccountModel))
             session.add_all(

@@ -20,7 +20,7 @@ NOW = 1794454800
 WEB = dict(enabled=False, base_url='https://pool.example.invalid', admin_token_configured=True,
     protocol='auto', target_mode='quota', target_value=2300, refill_below=2000,
     interval_minutes=17, max_attempts_per_run=7, daily_registration_limit=0,
-    max_consecutive_failures=4, delay_seconds=11, request_timeout=31)
+    max_consecutive_failures=4, delay_seconds=11, request_timeout=31, bind_2fa=True)
 INSPECTION = dict(enabled=False, interval_minutes=37, concurrency=2, delay_seconds=7,
     probe_enabled=True, backfill_rt_enabled=True, backfill_allow_login=False,
     only_missing_rt=False, only_sms_verified=False, upload_cpa=True, upload_sub2api=False,
@@ -74,6 +74,10 @@ class Fixtures:
         if path=='/auth/status': result={'has_password':False}
         elif path=='/platforms': result=[{'name':'chatgpt','display_name':'ChatGPT'},{'name':'cursor','display_name':'Cursor'}]
         elif path=='/accounts/stats': result={'total':486,'by_platform':{'chatgpt':438,'cursor':48},'by_status':{'registered':421,'subscribed':42,'trial':16,'expired':4,'invalid':2,'banned':1}}
+        elif path=='/dashboard/overview':
+            result = dict(timezone='Asia/Shanghai', accounts=dict(total=486, chatgpt_total=438,
+                by_platform={'chatgpt':438,'cursor':48}, by_status={'registered':421,'subscribed':42,'trial':16,'expired':4,'invalid':2,'banned':1}),
+                tasks=dict(active_count=1, recent_items=[task()], daily_7d=[]), team=dict(workspaces=[]))
         elif path=='/mail-imports/snapshot': result={'type':'microsoft','source':'','label':'离线邮箱池','count':307,
             'stats':{'total':307,'used':130,'available':170,'in_use':3,'failed':2,'disabled':2,'other':0},
             'usage_note':'离线测试数据，统计全量池记录。','error':'','items':[],'truncated':True,'filename':'','path':'','pool_dir':''}
@@ -104,6 +108,10 @@ class Fixtures:
         elif path=='/tasks/page':
             result={'items':[task('active_abcdef12','running','inspection')] if query.get('status')==['active'] else [task('finished_87654321')],
                 'total':1,'offset':0,'limit':50}
+        elif path=='/tasks/active_abcdef12':
+            result=task('active_abcdef12','running','inspection',logs=['离线巡检日志'],log_count=1,next_since=1)
+        elif path=='/tasks/active_abcdef12/logs/stream':
+            return route.fulfill(content_type='text/event-stream',body='data: {"done":true,"status":"done"}\n\n')
         elif path=='/accounts': result={'items':[dict(id=1,platform='chatgpt',email='demo@example.invalid',password='',status='registered',
                 token='',user_id='user_1',created_at='2026-11-12T02:00:00Z',extra_json=json.dumps({
                 'account_purpose':'chatgpt_web_pool','access_token':'','sync_statuses':{'chatgpt2api':{'imported':True,'ready':False,'needs_resync':True}}}))], 'total':1}
@@ -139,6 +147,10 @@ def main():
             return page.get_by_role('button').filter(has_text=re.compile(r'^' + r'\s*'.join(re.escape(char) for char in label) + r'$'))
         def open_page(path,title):
             page.goto(args.url+path,wait_until='networkidle')
+            if path == '/accounts/chatgpt':
+                expect(page.get_by_role('button', name='刷新账号')).to_be_visible()
+                expect(page.locator('.accounts-count')).to_contain_text('共 1 个账号')
+                return
             expect(page.get_by_role('heading',name=title,exact=True)).to_be_visible()
         open_page('/chatgpt-web-pool','Web 账号池')
         expect(page.locator('#target_value')).to_have_value('2300')
@@ -233,7 +245,7 @@ def main():
         assert sms_put['config']==SMS,sms_put
         passed('Stock folded protection/retry/cost config round-trips unchanged')
 
-        for path,title,filename in [('/', '运营总览','dashboard-desktop'),('/running-tasks','任务运行','tasks-desktop'),('/accounts/chatgpt','ChatGPT 账号','accounts-desktop'),('/settings','全局配置','settings-desktop'),('/proxies','代理管理','proxies-desktop'),('/history','任务历史','history-desktop'),('/payments','支付中心','payments-desktop')]:
+        for path,title,filename in [('/', '运营驾驶舱','dashboard-desktop'),('/running-tasks','任务运行','tasks-desktop'),('/accounts/chatgpt','ChatGPT 账号','accounts-desktop'),('/settings','全局配置','settings-desktop'),('/proxies','代理管理','proxies-desktop'),('/history','任务历史','history-desktop'),('/payments','支付中心','payments-desktop')]:
             open_page(path,title)
             page.screenshot(path=str(output/(filename+'.png')),full_page=True)
         passed('All changed management routes render with mock data')

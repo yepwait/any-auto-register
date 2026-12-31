@@ -4,8 +4,9 @@ from sqlmodel import Session
 from pydantic import BaseModel
 from typing import Optional
 from core.db import AccountModel, get_session
-from services.chatgpt_account_state import apply_chatgpt_status_policy
-import json, sys
+from services.chatgpt_account_purpose import is_web_pool_account
+from services.chatgpt_account_state import account_refresh_token
+from services.chatgpt_sync import update_account_model_local_probe
 
 
 router = APIRouter(prefix="/chatgpt", tags=["chatgpt"])
@@ -38,7 +39,7 @@ def _to_codex_account(acc: AccountModel):
     a = _Acc()
     a.email = acc.email
     a.access_token = extra.get("access_token") or acc.token
-    a.refresh_token = extra.get("refresh_token", "")
+    a.refresh_token = account_refresh_token(acc)
     a.id_token = extra.get("id_token", "")
     a.session_token = extra.get("session_token", "")
     a.client_id = extra.get("client_id", "app_EMoamEEZ73f0CkXaXp7hrann")
@@ -48,15 +49,10 @@ def _to_codex_account(acc: AccountModel):
     return a
 
 
-def _persist_local_probe(acc: AccountModel, probe: dict, session: Session) -> None:
-    extra = acc.get_extra()
-    extra["chatgpt_local"] = probe
-    acc.set_extra(extra)
-    apply_chatgpt_status_policy(acc, local_probe=probe)
-    from datetime import datetime
-    acc.updated_at = datetime.utcnow()
-    session.add(acc)
-    session.commit()
+def _persist_local_probe(acc: AccountModel, probe: dict, session: Session | None, *, credential_source=None) -> None:
+    update_account_model_local_probe(acc, probe, session=session, commit=False, credential_source=credential_source)
+    if session is not None:
+        session.commit()
 
 
 # ── Token 刷新 ──────────────────────────────────────────────
@@ -125,7 +121,7 @@ def check_subscription(account_id: int, proxy: Optional[str] = None,
     from platforms.chatgpt.status_probe import probe_local_chatgpt_status
 
     probe = probe_local_chatgpt_status(codex_acc, proxy=proxy)
-    _persist_local_probe(acc, probe, session)
+    _persist_local_probe(acc, probe, session, credential_source=codex_acc)
     return {
         "email": acc.email,
         "subscription": probe.get("subscription", {}).get("plan", "unknown"),
@@ -142,7 +138,7 @@ def probe_local_status(account_id: int, proxy: Optional[str] = None,
     from platforms.chatgpt.status_probe import probe_local_chatgpt_status
 
     probe = probe_local_chatgpt_status(codex_acc, proxy=proxy)
-    _persist_local_probe(acc, probe, session)
+    _persist_local_probe(acc, probe, session, credential_source=codex_acc)
     return {"ok": True, "email": acc.email, "probe": probe}
 
 
@@ -174,6 +170,8 @@ def upload_sub2api(account_id: int, req: Sub2ApiUploadReq,
                    session: Session = Depends(get_session)):
     acc = _get_account(account_id, session)
     codex_acc = _to_codex_account(acc)
+    if is_web_pool_account(acc) and not codex_acc.refresh_token:
+        return {"ok": False, "message": "Web 号池账号需先补全 refresh_token 才能上传到 Sub2API"}
 
     from platforms.chatgpt.sub2api_upload import upload_to_sub2api
 

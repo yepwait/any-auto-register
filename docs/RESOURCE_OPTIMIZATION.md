@@ -38,11 +38,11 @@
 
 - Additive `task_run_logs(task_id, sequence, line, created_at)` table stores new logs incrementally. `task_runs` gains counters/version fields; legacy JSON is preserved unchanged.
 - Append buffer flushes about once a second or at 256 lines/1MiB, with terminal-state/normal shutdown flush.
-- Durable log count and append lines commit atomically. Failed ordinary commits retain the append buffer for retry.
+- Durable log count and append lines commit atomically. Failed commits retain the append buffer for retry. If it fills during a sustained write outage, additional lines go to the console with a warning until writes recover.
 - GET/detail/SSE do not persist state. SSE uses absolute cursors, bounded pages and thread-offloaded SQLite reads; pending evicted lines remain readable before the writer tick.
-- Memory tails: production 2,000 lines / approximately 512KiB per task. Finished task records are evicted from memory; full database history remains available.
+- Memory tails use up to 2,000 lines and approximately 1MiB per task by default. The Web pool parent shows child IDs, outcomes and warnings. Each child keeps its own detailed stream for the retention period.
 - Task summaries are SQL projections with source/status filtering and pagination; they exclude log and error bodies. TaskLog totals use SQL COUNT.
-- No historical task/credential records were deleted, and no VACUUM or speculative SQLite/WAL tuning was performed.
+- Writable SQLite files use WAL, synchronous NORMAL and a 30-second busy timeout. Keep the database, WAL and shared-memory files on the same writable local volume. SQLAlchemy hides bound parameters in errors. The default connection pool and temporary storage settings still apply.
 
 ### Frontend
 
@@ -91,7 +91,9 @@ Observed shortly before/after cutover (different snapshots, not a controlled sus
 ## Maintenance and limitations
 
 - The deployment image inherits the existing verified runtime to avoid pip/npm/browser downloads or long builds on a 3.6GB host. It **still contains old browser binaries on disk**; lower RSS does not mean a smaller image. A later clean `Dockerfile.server` build can reduce image disk use.
-- Old log JSON remains in the database. Retention/deletion is intentionally not automatic; agree a retention policy and back up before deleting history.
+- Every five minutes the enabled scheduler prunes completed history in short transactions. Back up and verify the database before enabling this on an existing installation. For a staged rollout set all three retention limits to zero until ready. Invalid settings skip cleanup with a warning.
+- `APP_TASK_HISTORY_DAYS=30` expires finished runs by last update and account logs by creation time. `APP_TASK_HISTORY_MAX_RUNS=10000` and `APP_TASK_HISTORY_MAX_LOGS=50000` expire excess rows independently of age. Zero disables each individual limit. In-memory tasks and the current webhook claim are protected. Account logs lack task IDs, so cleanup retains the entire time window from the oldest pending or running task.
+- `APP_TASK_HISTORY_BATCH_SIZE=500` (1–1000) limits line and account-log deletes. Each round considers at most 100 finished runs and removes each summary after its final line. `APP_TASK_HISTORY_BATCHES=10` (1–100) caps rounds per tick. Interrupted cleanup resumes on the next tick. SQLite reuses freed pages. Reclaiming disk space requires a separate offline VACUUM with adequate free storage.
 - Memory/log queues are not crash-durable. A hard power loss or SIGKILL can lose the latest approximately one-second append buffer; account credentials and terminal/normal-stop results are flushed through existing durable paths.
 - Background TaskLog/upload errors are recorded, not a durable retry-outbox guarantee during database/network failure.
 - Limits are per Python process. Do not start multiple uvicorn workers without cross-process task coordination.

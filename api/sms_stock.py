@@ -138,7 +138,7 @@ def _run(task_id: str, settings: service.SmsStockSettings, trigger: str):
         skipped=result.skipped, errors=result.errors,
     )
     tasks._persist_task_snapshot(task_id)
-    tasks._task_store.cleanup()
+    tasks.cleanup_finished_tasks()
 
 
 def enqueue(*, trigger="schedule", background_tasks: BackgroundTasks | None = None):

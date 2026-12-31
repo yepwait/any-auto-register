@@ -139,11 +139,10 @@ class ChatGPTPlatform(BasePlatform):
         proxy = self.config.proxy if self.config else None
         extra = account.extra or {}
         from services.chatgpt_account_purpose import is_web_pool_account
+        from services.chatgpt_account_state import account_refresh_token
         web_only = is_web_pool_account(account)
-        if web_only and action_id in {
-            "upload_cpa", "upload_sub2api", "upload_tm", "upload_codex_proxy",
-        }:
-            return {"ok": False, "error": "Web 号池账号不会自动外传到 CPA／Sub2API／CodexProxy；如需请用普通账号流程"}
+        if web_only and action_id in {"upload_cpa", "upload_tm", "upload_codex_proxy"}:
+            return {"ok": False, "error": "Web 号池账号不支持上传到 CPA／Team Manager／CodexProxy"}
 
         class _A:
             pass
@@ -151,7 +150,7 @@ class ChatGPTPlatform(BasePlatform):
         a = _A()
         a.email = account.email
         a.access_token = extra.get("access_token") or account.token
-        a.refresh_token = extra.get("refresh_token", "")
+        a.refresh_token = account_refresh_token(account)
         a.id_token = extra.get("id_token", "")
         a.session_token = extra.get("session_token", "")
         a.client_id = extra.get("client_id", "app_EMoamEEZ73f0CkXaXp7hrann")
@@ -350,6 +349,8 @@ class ChatGPTPlatform(BasePlatform):
         if action_id == "upload_sub2api":
             from platforms.chatgpt.sub2api_upload import upload_to_sub2api
 
+            if web_only and not a.refresh_token:
+                return {"ok": False, "error": "Web 号池账号需先补全 refresh_token 才能上传到 Sub2API"}
             ok, msg = upload_to_sub2api(
                 a,
                 api_url=params.get("api_url"),

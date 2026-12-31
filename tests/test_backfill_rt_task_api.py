@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, delete, select
 
 from core.db import AccountModel, engine
+from core.task_runtime import RegisterTaskStore
 from services.chatgpt_rt_backfill import select_backfill_targets
 
 
@@ -79,6 +80,7 @@ class BackfillTaskEndpointTests(unittest.TestCase):
     def setUp(self):
         from api.tasks import router
 
+        self.enterContext(mock.patch("api.tasks._task_store", RegisterTaskStore()))
         with Session(engine) as session:
             session.exec(delete(AccountModel))
             session.add_all(

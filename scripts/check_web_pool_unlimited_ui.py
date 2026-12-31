@@ -15,9 +15,22 @@ class UnlimitedFixtures(Fixtures):
         self.detail_outcome=None
         self.detail_registered=0
         self.event_stream=False
+        self.fatal_reason = '微软邮箱池已耗尽，请导入可用邮箱'
+        self.child_ids = ['child_00000001', 'child_00000002']
 
     def handle(self,route):
         path=urlsplit(route.request.url).path
+        if self.mode == 'fatal' and path == '/api/tasks/child_00000001':
+            return route.fulfill(status=404, json={'detail': '任务不存在'})
+        if self.mode == 'fatal' and path == '/api/tasks/child_00000002':
+            child = task('child_00000002', source='chatgpt_web_pool_register', logs=['子任务详细记录'])
+            child['meta'] = {'non_retryable': True, 'fatal_reason': self.fatal_reason}
+            return route.fulfill(json=child)
+        if self.mode == 'fatal' and path == '/api/tasks/page':
+            row = task(status='failed')
+            row['meta'].update(outcome='non_retryable', reason=self.fatal_reason)
+            items = [row] if 'status=finished' in route.request.url else []
+            return route.fulfill(json={'items': items, 'total': len(items)})
         if path=='/api/chatgpt-web-pool/status':
             # Reuse the complete base fixture then add task policy/outcome.
             class Capture:
@@ -30,6 +43,9 @@ class UnlimitedFixtures(Fixtures):
                     if self.blocked:
                         row['registered']=0;row['success']=0;row['error_count']=0
                         row['meta'].update(outcome='quota_unknown',reason='额度未知，等待远端确认')
+                    if self.mode == 'fatal':
+                        data['realtime'].update(status='paused', reason=self.fatal_reason, pending=True)
+                        row['meta'].update(outcome='non_retryable', reason=self.fatal_reason, child_task_ids=self.child_ids)
                     return route.fulfill(**{**kwargs,'body':json.dumps(data,ensure_ascii=False)})
             return super().handle(Capture())
         if path=='/api/tasks/mock_web_98765432':
@@ -40,6 +56,9 @@ class UnlimitedFixtures(Fixtures):
             row['meta'].update(settings={'max_attempts_per_run':self.detail_limit,'max_consecutive_failures':0 if self.detail_limit==0 else 3,'daily_registration_limit':0},
                                attempt_limit_unlimited=self.detail_limit==0)
             if self.detail_outcome:row['meta']['outcome']=self.detail_outcome
+            if self.mode == 'fatal':
+                row['status'] = 'failed'
+                row['meta'].update(outcome='non_retryable', reason=self.fatal_reason, child_task_ids=self.child_ids)
             if self.event_stream:row['status']='running'
             return route.fulfill(content_type='application/json',body=json.dumps(row,ensure_ascii=False))
         if path=='/api/tasks/mock_web_98765432/logs/stream':
@@ -138,6 +157,36 @@ def main():
         assert not overflow
         page.screenshot(path=str(output/'quota-blocked-mobile.png'),full_page=True)
         passed('Mobile status and zero controls remain accessible without document overflow')
+        fixtures.mode = 'fatal'
+        fixtures.blocked = False
+        fixtures.detail_outcome = 'non_retryable'
+        open_page()
+        expect(page.locator('.admin-metric--warning')).to_contain_text('实时补号已暂停')
+        expect(page.locator('.ant-alert-warning').filter(has_text=fixtures.fatal_reason)).to_be_visible()
+        expect(page.get_by_text('监控中', exact=True)).to_have_count(0)
+        passed('Paused Web pool shows the failure reason directly on mobile')
+        page.set_viewport_size({'width': 1440, 'height': 1080})
+        open_log()
+        expect(dialog).to_contain_text('本轮补号已中止')
+        button('查看最新子任务日志').click()
+        expect(page.get_by_text('子任务详细记录', exact=True)).to_be_visible()
+        expect(page.get_by_text('注册遇到不可重试的错误', exact=True)).to_be_visible()
+        page.locator('.ant-drawer-close').last.click()
+        expect(dialog).to_have_count(1)
+        page.locator('.ant-drawer .ant-select-selector').click()
+        page.get_by_text('子任务 #00000001', exact=True).click()
+        expect(page.get_by_text('子任务日志已过期或已删除')).to_be_visible()
+        page.locator('.ant-drawer-close').last.click()
+        expect(dialog).to_have_count(1)
+        expect(dialog).to_contain_text('历史任务按当时配置执行')
+        passed('Child detail and expired history both return to the parent log')
+        page.goto(args.url + '/running-tasks', wait_until='networkidle')
+        page.get_by_role('tab', name=re.compile('已结束')).click()
+        expect(page.get_by_text('不可重试', exact=True)).to_be_visible()
+        button('日志').click()
+        button('查看最新子任务日志').click()
+        expect(page.get_by_text('子任务详细记录', exact=True)).to_be_visible()
+        passed('Running task history distinguishes fatal outcomes')
         assert not errors,errors
         assert not fixtures.unknown,fixtures.unknown
         assert not any(path.endswith('/run') for _,path,_ in fixtures.writes)

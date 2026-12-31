@@ -266,4 +266,3 @@ def test_poisoned_account_quarantine_skips_requeue_and_advances_pool(pool):
 
     next_claim = OutlookMailbox().get_email()
     assert next_claim.email == MAILBOXES[1]
-

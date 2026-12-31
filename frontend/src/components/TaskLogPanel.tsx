@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { Button, message, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Drawer, message, Select, Space, Tag, Typography } from 'antd'
 import { CopyOutlined, DownloadOutlined, FastForwardOutlined, StopOutlined } from '@ant-design/icons'
 
 import { API_BASE, apiFetch, getToken } from '@/lib/utils'
 
 interface TaskLogPanelProps {
   taskId: string
+  childTaskIds?: string[]
   onDone?: () => void
   /** 任务类型只影响文案，日志流对所有后台任务都是同一套 */
   kind?: TaskKind
@@ -40,7 +41,9 @@ interface RegisterSummary {
 
 interface LogPayload extends Partial<RegisterSummary> {
   created_at?: number | string | null
-  meta?: { attempt_limit_unlimited?: boolean; outcome?: string; reason?: string; settings?: { max_attempts_per_run?: number; max_consecutive_failures?: number; daily_registration_limit?: number } }
+  meta?: { attempt_limit_unlimited?: boolean; outcome?: string; reason?: string; fatal_reason?: string;
+    non_retryable?: boolean; child_task_ids?: string[];
+    settings?: { max_attempts_per_run?: number; max_consecutive_failures?: number; daily_registration_limit?: number } }
   logs?: string[]
   line?: string
   sequence?: number
@@ -88,6 +91,7 @@ function normalizeSummary(next: RegisterSummary): RegisterSummary {
 }
 
 function lineToneClass(line: string): string {
+  if (line.includes('[WARN]') || line.includes('不可重试')) return 'log-line--warning'
   const batchSummary = line.match(/成功 (\d+) 个, 跳过 \d+ 个, 失败 (\d+) 个$/)
   if (batchSummary) {
     if (Number(batchSummary[2]) > 0) return 'log-line--danger'
@@ -112,7 +116,7 @@ export function TaskLogPanel(props: TaskLogPanelProps) {
   return <TaskLogContent key={props.taskId} {...props} />
 }
 
-function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeight }: TaskLogPanelProps) {
+function TaskLogContent({ taskId, childTaskIds, onDone, kind = 'register', operation, fitHeight }: TaskLogPanelProps) {
   const text = kind === 'payment'
     ? (operation === 'link'
       ? { success: '提链成功', registered: '已处理', total: '总共账号', done: '提链任务完成' }
@@ -125,6 +129,8 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
   const [summary, setSummary] = useState<RegisterSummary>({ success: 0, registered: 0, total: 0 })
   const [taskInfo, setTaskInfo] = useState<Pick<LogPayload, 'created_at' | 'meta'>>({})
   const [error, setError] = useState('')
+  const [childId, setChildId] = useState<string>()
+  const [missing, setMissing] = useState(false)
   const [terminalStatus, setTerminalStatus] = useState<TaskTerminalStatus>('idle')
   const [skipLoading, setSkipLoading] = useState(false)
   const [stopLoading, setStopLoading] = useState(false)
@@ -289,7 +295,7 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
       }
     }
     const refreshTaskInfo = async () => {
-      if (kind !== 'chatgpt_web_pool') return
+      if (kind !== 'chatgpt_web_pool' && kind !== 'chatgpt_web_pool_register') return
       try {
         const snapshot = await apiFetch(`/tasks/${taskId}`, { signal: controller.signal }) as LogPayload
         if (!controller.signal.aborted) setTaskInfo({ created_at: snapshot.created_at, meta: snapshot.meta })
@@ -326,6 +332,10 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
         }
       } catch (error_: unknown) {
         if (controller.signal.aborted) return true
+        if (kind === 'chatgpt_web_pool_register' && error_ instanceof Error && error_.message === '任务不存在') {
+          setMissing(true)
+          return true
+        }
         setError(error_ instanceof Error ? error_.message : '获取任务快照失败')
       }
       return false
@@ -472,7 +482,13 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
     panelRef.current.scrollTop = panelRef.current.scrollHeight
   }, [lines])
 
+  if (missing) return <Alert type="warning" showIcon message="子任务日志已过期或已删除" />
+
   const webTask = kind === 'chatgpt_web_pool'
+  const snapshotIds = taskInfo.meta?.child_task_ids
+  const ids = terminalStatus === 'idle' ? childTaskIds ?? snapshotIds : snapshotIds ?? childTaskIds
+  const children = webTask && Array.isArray(ids)
+    ? ids.filter(id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id)).slice(-100).reverse() : []
   const taskSettings = taskInfo.meta?.settings
   const webLimit = taskSettings?.max_attempts_per_run
   const totalLabel = webTask && (webLimit === 0 || taskInfo.meta?.attempt_limit_unlimited)
@@ -485,8 +501,11 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
   const createdLabel = createdDate && !Number.isNaN(createdDate.getTime()) ? createdDate.toLocaleString('zh-CN') : '时间未提供'
   const limitText = (value: number | undefined) => value === 0 ? '不限' : value === undefined ? '未记录' : String(value)
   const quotaBlocked = webTask && taskInfo.meta?.outcome === 'quota_unknown'
+  const nonRetryable = taskInfo.meta?.outcome === 'non_retryable' || taskInfo.meta?.non_retryable
   const footerText =
-    quotaBlocked && terminalStatus !== 'idle'
+    nonRetryable && terminalStatus !== 'idle'
+      ? null
+      : quotaBlocked && terminalStatus !== 'idle'
       ? { text: '额度未知，本任务未继续注册', color: 'var(--warning)' }
       : terminalStatus === 'done'
       ? { text: text.done, color: kind === 'bind_2fa' || kind === 'rotate_2fa' ? 'var(--text-muted)' : 'var(--success)' }
@@ -502,6 +521,20 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeigh
       flexDirection: 'column',
       ...(fitHeight ? { flex: 1, minHeight: 0 } : { height: '100%' }),
     }}>
+      {nonRetryable ? <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+        message={webTask ? '本轮补号已中止' : '注册遇到不可重试的错误'}
+        description={taskInfo.meta?.reason || taskInfo.meta?.fatal_reason} /> : null}
+      {children.length > 0 ? <Space wrap style={{ marginBottom: 12 }}>
+        <Button size="small" onClick={() => setChildId(children[0])}>查看最新子任务日志</Button>
+        {children.length > 1 ? <Select size="small" showSearch optionFilterProp="label"
+          aria-label="选择注册子任务" placeholder={`最近 ${children.length} 个子任务`} style={{ width: 210 }}
+          options={children.map(id => ({ value: id, label: `子任务 #${id.slice(-8)}` }))}
+          value={childId} onChange={setChildId} /> : null}
+      </Space> : null}
+      {webTask ? <Drawer title={`注册子任务日志 #${childId?.slice(-8) ?? ''}`} width={680}
+        open={Boolean(childId)} onClose={() => setChildId(undefined)} destroyOnClose>
+        {childId ? <TaskLogPanel taskId={childId} kind="chatgpt_web_pool_register" /> : null}
+      </Drawer> : null}
       <Space wrap style={{ marginBottom: 8 }}>
         <Tag className="log-stat log-stat--success" bordered={false}>{text.success}：{summary.success}</Tag>
         <Tag className="log-stat log-stat--info" bordered={false}>{text.registered}：{summary.registered}</Tag>

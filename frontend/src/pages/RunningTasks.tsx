@@ -40,7 +40,8 @@ interface TaskSnapshot {
   platform: string
   source: string
   kind?: string
-  meta?: { kind?: string; attempt_limit_unlimited?: boolean; outcome?: string; settings?: { max_attempts_per_run?: number } }
+  meta?: { kind?: string; attempt_limit_unlimited?: boolean; outcome?: string; non_retryable?: boolean;
+    reason?: string; fatal_reason?: string; child_task_ids?: string[]; settings?: { max_attempts_per_run?: number } }
   status: 'pending' | 'running' | 'done' | 'failed' | 'stopped'
   total?: number | null
   registered?: number | null
@@ -132,6 +133,9 @@ function taskTotalText(task: TaskSnapshot) {
 }
 
 function taskStatus(task: TaskSnapshot) {
+  if (task.meta?.outcome === 'non_retryable' || task.meta?.non_retryable) {
+    return <Tooltip title={task.meta.reason || task.meta.fatal_reason}><Badge status="warning" text="不可重试" /></Tooltip>
+  }
   if (task.meta?.outcome === 'quota_unknown') return <Badge status="warning" text="额度未知，未继续" />
   const cfg = STATUS_CONFIG[task.status] || { color: 'default' as const, label: task.status }
   return <Badge status={cfg.color} text={cfg.label} />
@@ -301,6 +305,7 @@ export default function RunningTasks() {
   const [loadError, setLoadError] = useState(false)
   const [hasLoaded, setHasLoaded] = useState(false)
   const [logTask, setLogTask] = useState<LogSelection | null>(null)
+  const historyTask = finishedTasks.find(task => task.id === logTask?.id)
 
   const requestTasks = useCallback(async (signal: AbortSignal) => {
     // Active work has its own query, so old completed records never push it off the page.
@@ -469,6 +474,7 @@ export default function RunningTasks() {
                 key={selectedTask.id}
                 taskId={selectedTask.id}
                 kind={taskLogKind(selectedTask)}
+                childTaskIds={selectedTask.meta?.child_task_ids}
                 onDone={() => void load()}
               /> : hasLoaded ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择一个活动任务查看实时日志" /> : <Text type="secondary">日志状态未知</Text>}
             </Card>
@@ -531,7 +537,7 @@ export default function RunningTasks() {
         destroyOnClose
         styles={{ body: { padding: 16 } }}
       >
-        {logTask ? <TaskLogPanel taskId={logTask.id} kind={logTask.kind} onDone={() => void load()} /> : null}
+        {logTask ? <TaskLogPanel taskId={logTask.id} kind={logTask.kind} childTaskIds={historyTask?.meta?.child_task_ids} onDone={() => void load()} /> : null}
       </Drawer>
     </div>
   )

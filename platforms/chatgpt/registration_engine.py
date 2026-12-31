@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from core.base_mailbox import BaseMailbox
-from core.task_runtime import TaskInterruption
+from core.task_runtime import FatalPoolRegisterError, TaskInterruption
 from platforms.chatgpt.protocol import AuthFlow, AuthResult, Config
 from platforms.chatgpt.protocol.auth_flow import PhoneVerificationRequiredError
 from platforms.chatgpt.protocol.mailbox_adapter import MailboxProviderAdapter
@@ -151,7 +151,7 @@ class ChatGPTRegistrationEngine:
             # 协议中的兜底分支可能吞掉异常，正常返回也必须检查持久标记。
             if self.web_only and getattr(flow, "_phone_verification_required", False):
                 raise PhoneVerificationRequiredError()
-        except TaskInterruption:
+        except (TaskInterruption, FatalPoolRegisterError):
             raise
         except Exception as exc:
             registration = self._salvage(flow, exc)
@@ -515,20 +515,20 @@ class ChatGPTRegistrationEngine:
         has_credentials = bool(result.access_token or result.session_token or result.refresh_token)
         web_missing_at = self.web_only and not str(result.access_token or "").strip()
         if phone_required or web_missing_at or not has_credentials:
-            if web_missing_at and not phone_required:
-                raw_error = str(exc or "").strip()
+            retryable = bool(getattr(exc, "retryable", True))
+            if web_missing_at and has_credentials and not phone_required and retryable:
+                raw_error = str(exc).strip()
+                message = "Web-only 注册未取得 access_token，不能上传到 Web 池"
                 if raw_error and "Web-only 注册未取得 access_token" not in raw_error:
-                    exc = RuntimeError(
-                        f"Web-only 注册未取得 access_token，不能上传到 Web 池：{raw_error}"
-                    )
-                else:
-                    exc = RuntimeError("Web-only 注册未取得 access_token，不能上传到 Web 池")
+                    exc = RuntimeError(f"{message}：{raw_error}")
+                elif not raw_error:
+                    exc = RuntimeError(message)
             return RegistrationResult(
                 success=False,
                 email=getattr(result, "bound_email", "") or result.email or self.email,
                 password=result.password or self.password,
                 error_message=str(exc),
-                retryable=False if web_missing_at else bool(getattr(exc, "retryable", True)),
+                retryable=retryable and not phone_required and not (web_missing_at and has_credentials),
             )
 
         needs_refresh_token = self.mode == REGISTRATION_MODE_REFRESH_TOKEN
