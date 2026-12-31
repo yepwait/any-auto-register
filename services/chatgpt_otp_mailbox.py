@@ -25,7 +25,14 @@ logger = logging.getLogger(__name__)
 # 按地址收信时的轮询间隔，和邮箱池实现里的节奏保持一致
 POLL_INTERVAL_SECONDS = 5.0
 ICLOUD_FETCH_LIMIT = 20
-MICROSOFT_MAIL_DOMAINS = {"outlook.com", "outlook.cn", "hotmail.com", "live.com", "live.cn", "msn.com"}
+MICROSOFT_MAIL_DOMAINS = {
+    "outlook.com", "outlook.cn", "outlook.jp", "outlook.de", "outlook.fr", "outlook.es",
+    "outlook.it", "outlook.co.uk", "outlook.com.au", "outlook.com.br", "outlook.in", "outlook.kr",
+    "hotmail.com", "hotmail.co.uk", "hotmail.co.jp", "hotmail.de", "hotmail.fr", "hotmail.es",
+    "hotmail.it", "hotmail.ca", "hotmail.com.au", "hotmail.com.br", "hotmail.co.nz", "hotmail.nl",
+    "live.com", "live.cn", "live.co.uk", "live.jp", "live.de", "live.fr", "live.it", "live.ca",
+    "live.com.au", "live.nl", "live.com.mx", "msn.com", "windowslive.com", "passport.com",
+}
 
 
 class ICloudAliasMailProvider(MailProvider):
@@ -211,13 +218,14 @@ def _prime(provider: MailProvider) -> None:
 
 
 def _build_icloud_provider(address: str, *, log_fn=None, **_kwargs):
+    from sqlalchemy import func
     from sqlmodel import Session, select
 
     from core.db import ICloudAliasModel, engine
 
     with Session(engine) as session:
         alias = session.exec(
-            select(ICloudAliasModel).where(ICloudAliasModel.address == address)
+            select(ICloudAliasModel).where(func.lower(ICloudAliasModel.address) == address.lower())
         ).first()
         alias_id = alias.id if alias else None
 
@@ -253,17 +261,6 @@ def _build_outlook_provider(address: str, *, config: dict, account_extra: dict |
             email=account_extra.get("mailbox_email") or address,
             **snapshot,
         )
-        credentials = {
-            "provider": "microsoft",
-            "password": row.password or "",
-            "client_id": row.client_id or "",
-            "refresh_token": row.refresh_token or "",
-            "account_type": row.account_type or "microsoft_oauth",
-            "mailapi_url": row.mailapi_url or "",
-        }
-        account_id = str(row.id or "")
-        # IMAP/OAuth 认的是号池里那条记录的地址，别名登不上去
-        login_email = (row.email or "").strip() or address
 
     # 备注：统一从池记录或快照对象读取凭据，避免分支缩进导致 provider 构建失败。
     credentials = {
@@ -337,12 +334,12 @@ def _build_configured_provider(
         return None, "没有配置邮箱服务"
     # 备注：微软邮箱必须经过专用构建器校验凭据，禁止通用分支生成空凭据 provider。
     if provider_key.lower() in {"microsoft", "outlook"}:
-        domain = address.rpartition("@")[2].strip().lower()
+        domain = address.rsplit("@", 1)[1].strip().lower() if "@" in address else ""
         microsoft_pool = (
             str(account_extra.get("mail_provider") or "").strip().lower() in {"microsoft", "outlook"}
             or str(account_extra.get("provider") or "").strip().lower() in {"microsoft", "outlook"}
-            or account_extra.get("outlook_account_type") == "microsoft_oauth"
-            or account_extra.get("account_type") == "microsoft_oauth"
+            or any(str(account_extra.get(key) or "").strip().lower() in {"microsoft_oauth", "mailapi_url"}
+                   for key in ("outlook_account_type", "account_type"))
         )
         if domain not in MICROSOFT_MAIL_DOMAINS and not microsoft_pool:
             return None, "没有匹配该地址的收件通道，请检查邮箱来源和收件配置"

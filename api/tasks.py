@@ -6,7 +6,7 @@ from typing import Callable, Optional
 from copy import deepcopy
 from datetime import datetime, timezone
 from core.db import TaskLog, TaskRunModel, TaskRunLogModel, engine, retry_sqlite_locked
-from core.proxy_utils import redact_proxy_url as _mask_proxy_url, redact_url_credentials
+from core.proxy_utils import redact_log_values, redact_proxy_url as _mask_proxy_url, redact_url_credentials
 from sqlalchemy import func, case, delete, update
 from collections import deque
 from contextlib import ExitStack
@@ -15,6 +15,7 @@ from core.resource_limits import account_slot, bounded_as_completed, task_worker
 from core.task_runtime import (
     AttemptOutcome,
     AttemptResult,
+    FatalPoolRegisterError,
     NonRetryableRegisterError,
     RegisterTaskStore,
     SkipCurrentAttemptRequested,
@@ -131,7 +132,7 @@ def _utcnow() -> datetime:
 
 def _json_dumps(value, fallback):
     try:
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(redact_log_values(value), ensure_ascii=False)
     except Exception:
         return json.dumps(fallback, ensure_ascii=False)
 
@@ -139,7 +140,7 @@ def _json_dumps(value, fallback):
 def _json_loads(raw: str, fallback):
     try:
         return json.loads(raw or "")
-    except Exception:
+    except (TypeError, ValueError):
         return fallback
 
 
@@ -196,16 +197,16 @@ def _task_run_to_snapshot(row: TaskRunModel) -> dict:
             "status": row.status,
             "platform": row.platform,
             "source": row.source,
-            "meta": _json_loads(redact_url_credentials(row.meta_json), {}),
+            "meta": redact_log_values(_json_loads(row.meta_json, {})),
             "total": row.total,
             "progress": row.progress,
-            "logs": _json_loads(redact_url_credentials(row.logs_json), []) if row.logs_version == 0 else [],
+            "logs": redact_log_values(_json_loads(row.logs_json, [])) if row.logs_version == 0 else [],
             "log_count": row.log_count,
             "error_count": row.error_count,
             "success": row.success,
             "registered": row.registered,
             "skipped": row.skipped,
-            "errors": _json_loads(redact_url_credentials(row.errors_json), []),
+            "errors": redact_log_values(_json_loads(row.errors_json, [])),
             "control": _json_loads(row.control_json, {}),
             "cashier_urls": _json_loads(row.cashier_urls_json, []),
             "error": redact_url_credentials(row.error),
@@ -272,6 +273,7 @@ def _upsert_task_run(snapshot: dict) -> None:
 # One bounded append buffer, never a thread per log line. In tests/CLI mode
 # (writer not started) writes remain synchronous and deterministic.
 _log_io_lock = threading.RLock()
+_log_write_lock = threading.RLock()
 _pending_log_lines: deque = deque()
 _dirty_task_ids: set[str] = set()
 _log_pending_bytes = 0
@@ -283,13 +285,17 @@ _log_writer_running = False
 
 
 def _flush_task_logs() -> None:
+    """Serialize commits while readers can still see the pending prefix until it is durable."""
     global _log_pending_bytes
-    with _log_io_lock:
-        if not _pending_log_lines:
-            return
+    with _log_write_lock:
+        with _log_io_lock:
+            if not _pending_log_lines:
+                return
+            batch = tuple(_pending_log_lines)
+            batch_bytes = _log_pending_bytes
         with Session(engine) as session:
             counts: dict[str, int] = {}
-            for task_id, sequence, entry in _pending_log_lines:
+            for task_id, sequence, entry in batch:
                 session.add(TaskRunLogModel(task_id=task_id, sequence=sequence, line=entry))
                 counts[task_id] = max(counts.get(task_id, 0), sequence + 1)
             # Advance durable cursors in the same transaction as the new lines.
@@ -298,21 +304,26 @@ def _flush_task_logs() -> None:
                     TaskRunModel.id == task_id, TaskRunModel.log_count < count
                 ).values(log_count=count))
             session.commit()
-        _pending_log_lines.clear()
-        _log_pending_bytes = 0
+        with _log_io_lock:
+            for _ in batch:
+                _pending_log_lines.popleft()
+            _log_pending_bytes -= batch_bytes
 
 
 def _persist_task_snapshot(task_id: str) -> None:
-    with _log_io_lock:
-        if not _task_store.exists(task_id):
-            _dirty_task_ids.discard(task_id)
-            return
+    with _log_write_lock:
+        with _log_io_lock:
+            if not _task_store.exists(task_id):
+                _dirty_task_ids.discard(task_id)
+                return
+            snapshot = _task_store.snapshot(task_id, include_logs=False)
         # Flush append records first. A persisted cursor never claims log lines
         # that are still only in memory; final states are durable before return.
         _flush_task_logs()
-        snapshot = _task_store.snapshot(task_id, include_logs=False)
         _upsert_task_run(snapshot)
-        _dirty_task_ids.discard(task_id)
+        with _log_io_lock:
+            if _task_store.exists(task_id) and _task_store.snapshot(task_id, include_logs=False) == snapshot:
+                _dirty_task_ids.discard(task_id)
 
 
 def _persist_batch_progress(task_id: str) -> None:
@@ -330,10 +341,11 @@ def cleanup_finished_tasks() -> None:
 
 
 def flush_task_persistence() -> None:
+    _flush_task_logs()
     with _log_io_lock:
-        _flush_task_logs()
-        for task_id in list(_dirty_task_ids):
-            _persist_task_snapshot(task_id)
+        dirty = list(_dirty_task_ids)
+    for task_id in dirty:
+        _persist_task_snapshot(task_id)
 
 
 def start_task_persistence() -> None:
@@ -427,7 +439,7 @@ def _list_persisted_tasks(*, source: str | None = None, status: str | None = Non
     snapshots = []
     for row in rows:
         data = dict(row._mapping)
-        data["meta"] = _json_loads(redact_url_credentials(data.pop("meta_json")), {})
+        data["meta"] = redact_log_values(_json_loads(data.pop("meta_json"), {}))
         data["control"] = _json_loads(data.pop("control_json"), {})
         data["logs"] = []
         data["errors"] = []
@@ -436,6 +448,7 @@ def _list_persisted_tasks(*, source: str | None = None, status: str | None = Non
         data["updated_at"] = _to_epoch_seconds(data["updated_at"])
         if _task_store.exists(data["id"]):
             live = _task_store.snapshot(data["id"], include_logs=False)
+            live["meta"] = redact_log_values(live["meta"])
             live["error_count"] = max(int(live.get("error_count") or 0), len(live.get("errors") or []))
             live["errors"] = []
             data.update(live)
@@ -505,6 +518,7 @@ def _get_task_snapshot(task_id: str) -> dict:
     # GET is strictly read-only: live state comes from memory, not a forced save.
     if _task_store.exists(task_id):
         snapshot = _normalize_snapshot(_task_store.snapshot(task_id))
+        snapshot["meta"] = redact_log_values(snapshot["meta"])
         snapshot["next_since"] = snapshot["log_offset"] + len(snapshot["logs"])
         return snapshot
     snapshot = _get_persisted_task(task_id)
@@ -611,30 +625,30 @@ def _log(task_id: str, msg: str):
     """Append once; periodic bounded batches replace whole-history JSON rewrites."""
     global _log_pending_bytes
     entry = f"[{time.strftime('%H:%M:%S')}] {redact_url_credentials(msg)}"
-    with _log_io_lock:
-        ids = [task_id]
-        summary = str(msg).lstrip().startswith(("[OK]", "[FAIL]", "[WARN]", "[STOP]", "[SKIP]", "[ERROR]", "致命错误"))
-        parent_id = _task_store.parent_task_id(task_id, summary=summary)
-        if parent_id and parent_id != task_id and _task_store.exists(parent_id):
-            ids.append(parent_id)
-        if _log_buffer_full():
-            try:
-                retry_sqlite_locked(_flush_task_logs)
-            except Exception as exc:
-                logger.warning("[WARN] 日志缓冲已满，本条仅输出到控制台（%s） %s", type(exc).__name__, entry)
-                return
-        for target in ids:
-            sequence = _task_store.append_log(target, entry)
-            if sequence is not None:
-                _pending_log_lines.append((target, sequence, entry))
-                _log_pending_bytes += len(entry.encode("utf-8"))
-                _dirty_task_ids.add(target)
-        # Backpressure bounds retained lines even if the writer is slow/down.
-        if not _log_writer_running or _log_buffer_full():
-            try:
-                retry_sqlite_locked(flush_task_persistence)
-            except Exception as exc:
-                logger.warning("[WARN] 任务日志写入失败，保留缓冲等待重试（%s）", type(exc).__name__)
+    summary = str(msg).lstrip().startswith(("[OK]", "[FAIL]", "[WARN]", "[STOP]", "[SKIP]", "[ERROR]", "致命错误"))
+    while True:
+        with _log_io_lock:
+            if not _log_buffer_full():
+                parent_id = _task_store.parent_task_id(task_id, summary=summary)
+                targets = [task_id, parent_id] if parent_id and parent_id != task_id else [task_id]
+                for target in targets:
+                    sequence = _task_store.append_log(target, entry)
+                    if sequence is not None:
+                        _pending_log_lines.append((target, sequence, entry))
+                        _log_pending_bytes += len(entry.encode("utf-8"))
+                        _dirty_task_ids.add(target)
+                flush = not _log_writer_running or _log_buffer_full()
+                break
+        try:
+            retry_sqlite_locked(_flush_task_logs)
+        except Exception as exc:
+            logger.warning("[WARN] 日志缓冲已满，本条仅输出到控制台（%s） %s", type(exc).__name__, entry)
+            return
+    if flush:
+        try:
+            retry_sqlite_locked(flush_task_persistence)
+        except Exception as exc:
+            logger.warning("[WARN] 任务日志写入失败，保留缓冲等待重试（%s）", type(exc).__name__)
     print(entry)
 
 
@@ -649,7 +663,7 @@ def _save_task_log(
                 email=email,
                 status=status,
                 error=redact_url_credentials(error),
-                detail_json=redact_url_credentials(json.dumps(detail or {}, ensure_ascii=False)),
+                detail_json=json.dumps(redact_log_values(detail or {}), ensure_ascii=False),
             )
             s.add(log)
             s.commit()
@@ -657,7 +671,27 @@ def _save_task_log(
     if _task_admission_closed:
         retry_sqlite_locked(_write)
     else:
-        submit_task_log(retry_sqlite_locked, _write)
+        return submit_task_log(retry_sqlite_locked, _write)
+
+
+def _record_attempt(task_id: str, platform: str, email: str, status: str, **fields) -> None:
+    def warn(error):
+        _log(task_id, f"[WARN] 任务历史写入失败（{type(error).__name__}）")
+
+    def on_done(future):
+        if future.cancelled():
+            _log(task_id, "[WARN] 任务历史写入已取消")
+            return
+        error = future.exception()
+        if error is not None:
+            warn(error)
+
+    try:
+        pending = _save_task_log(platform, email, status, **fields)
+        if pending is not None:
+            pending.add_done_callback(on_done)
+    except Exception as exc:
+        warn(exc)
 
 
 def _report_proxy(task_id: str, url: str, *, success: bool) -> None:
@@ -793,7 +827,7 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
             result = _do_one_round(i, 1, total_rounds)
             dead_end_rounds = 1 if _is_dead_end(result) else 0
             for round_no in range(2, total_rounds + 1):
-                if result.outcome != AttemptOutcome.FAILED:
+                if result.outcome != AttemptOutcome.FAILED or result.fatal_pool_error or (web_only and not result.retryable):
                     break
                 if control.is_stop_requested():
                     break
@@ -816,10 +850,7 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
             if result.outcome == AttemptOutcome.FAILED:
                 # 注册记录按"一个序号一条结果"记，所以只有跑完所有轮次才落一条
                 # failed；否则重试成功了还会在统计里留下一条失败
-                try:
-                    _save_task_log(req.platform, result.email, "failed", error=result.message)
-                except Exception as exc:
-                    _log(task_id, f"[WARN] 注册失败记录写入失败（{type(exc).__name__}）")
+                _record_attempt(task_id, req.platform, result.email, "failed", error=result.message)
             return result
 
         def _do_one_round(i: int, round_no: int, rounds: int):
@@ -829,7 +860,7 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
             attempt_id: int | None = None
             round_suffix = f"（第 {round_no}/{rounds} 轮）" if rounds > 1 else ""
             _mailbox = None
-            attempt_succeeded = False
+            mailbox_consumed = False
             resources = ExitStack()
             try:
                 control.checkpoint()
@@ -941,7 +972,8 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                     account.extra.update({"account_purpose": WEB_POOL_PURPOSE, "chatgpt_web_only": True})
                     # 目标指纹不含密钥，用来避免更换服务器后把旧凭证自动发送到新地址。
                     account.extra["chatgpt_web_pool_target"] = str(req.extra.get("chatgpt_web_pool_target") or "")
-                saved_account = save_account(account)
+                saved_account = retry_sqlite_locked(save_account, account)
+                mailbox_consumed = True
                 if saved_account is not None and getattr(saved_account, "id", None) is not None:
                     _task_store.append_meta_list(task_id, "account_ids", int(saved_account.id))
                     _persist_batch_progress(task_id)
@@ -956,10 +988,12 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                 if _proxy:
                     _report_proxy(task_id, _proxy, success=True)
                 _log(task_id, f"[OK] 注册成功: {account.email}")
-                _save_task_log(req.platform, account.email, "success")
+                _record_attempt(task_id, req.platform, account.email, "success")
                 if not web_only:
-                    _auto_upload_integrations(task_id, saved_account or account)
-                attempt_succeeded = True
+                    try:
+                        _auto_upload_integrations(task_id, saved_account or account)
+                    except Exception as exc:
+                        _log(task_id, f"[WARN] 账号已保存，自动上传提交失败（{type(exc).__name__}）")
                 cashier_url = (account.extra or {}).get("cashier_url", "")
                 if cashier_url:
                     _log(task_id, f"  [升级链接] {cashier_url}")
@@ -968,7 +1002,8 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                 return AttemptResult.success()
             except SkipCurrentAttemptRequested as e:
                 _log(task_id, f"[SKIP] 已跳过当前账号: {e}")
-                _save_task_log(
+                _record_attempt(
+                    task_id,
                     req.platform,
                     current_email,
                     "skipped",
@@ -979,17 +1014,21 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                 _log(task_id, f"[STOP] {e}")
                 return AttemptResult.stopped(str(e))
             except Exception as e:
-                if _proxy and not isinstance(e, NonRetryableRegisterError):
+                fatal_pool_error = isinstance(e, FatalPoolRegisterError)
+                if _proxy and not fatal_pool_error:
                     _report_proxy(task_id, _proxy, success=False)
+                if web_only and isinstance(e, NonRetryableRegisterError) and not fatal_pool_error:
+                    mailbox_consumed = True
                 _log(task_id, f"[FAIL] 注册失败{round_suffix}: {e}")
                 return AttemptResult.failed(
                     str(e),
                     retryable=not isinstance(e, NonRetryableRegisterError),
+                    fatal_pool_error=fatal_pool_error,
                     email=current_email,
                 )
             finally:
                 # 备注：注册失败/跳过时归还已领取邮箱，避免凭据无故从池子消失。
-                if not attempt_succeeded and _mailbox is not None:
+                if not mailbox_consumed and _mailbox is not None:
                     recycled = getattr(_mailbox, "_last_account", None)
                     if recycled is not None:
                         try:
@@ -1021,7 +1060,7 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                     stopped = True
                 else:
                     errors.append(result.message)
-                    if not result.retryable:
+                    if result.fatal_pool_error:
                         _task_store.update_meta(task_id, {"non_retryable": True, "fatal_reason": result.message})
                 _task_store.update_counters(
                     task_id,
@@ -1315,14 +1354,12 @@ def _run_backfill_rt(task_id: str, account_ids: list[int], req: BackfillRtTaskRe
                     except Exception as exc:
                         _log(task_id, f"[WARN] 账号 #{account_id} 已保存 RT，后置测活失败（{type(exc).__name__}）")
                 _log(task_id, f"[OK] {email} {result.summary()}")
-                try:
-                    _save_task_log("chatgpt", email, "success", detail={"action": "backfill_rt"})
-                except Exception as exc:
-                    _log(task_id, f"[WARN] 账号 #{account_id} 已保存 RT，任务历史写入失败（{type(exc).__name__}）")
+                _record_attempt(task_id, "chatgpt", email, "success", detail={"action": "backfill_rt"})
                 return AttemptResult.success()
 
             _log(task_id, f"[FAIL] {email} {result.summary()}")
-            _save_task_log(
+            _record_attempt(
+                task_id,
                 "chatgpt",
                 email,
                 "failed",
@@ -1365,17 +1402,20 @@ def _run_bind_2fa(task_id: str, account_ids: list[int], req: Bind2faTaskRequest)
             attempt_id=attempt_id,
         )
 
-        with Session(engine) as s:
-            account = s.get(AccountModel, account_id)
-            if account is not None:
-                apply_two_factor_result(account, result, session=s, commit=True)
+        def save_result():
+            with Session(engine) as session:
+                account = session.get(AccountModel, account_id)
+                if account is None:
+                    raise LookupError("账号不存在，无法保存 2FA 结果")
+                apply_two_factor_result(account, result, session=session, commit=True)
 
+        retry_sqlite_locked(save_result)
         if result.ok:
             _log(task_id, f"[OK] {email} {result.summary()}")
             # 密钥只下发这一次，任务日志是用户当场导入验证器的唯一途径
             if result.secret:
                 _log(task_id, f"  TOTP 密钥: {result.secret}")
-            _save_task_log("chatgpt", email, "success", detail={"action": "bind_2fa"})
+            _record_attempt(task_id, "chatgpt", email, "success", detail={"action": "bind_2fa"})
             return AttemptResult.success()
 
         if result.already_bound:
@@ -1383,7 +1423,8 @@ def _run_bind_2fa(task_id: str, account_ids: list[int], req: Bind2faTaskRequest)
             return AttemptResult.skipped(f"{email}: {result.summary()}")
 
         _log(task_id, f"[FAIL] {email} {result.summary()}")
-        _save_task_log(
+        _record_attempt(
+            task_id,
             "chatgpt",
             email,
             "failed",
@@ -1515,7 +1556,7 @@ def _create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundT
             "missing_ids": missing_ids,
         },
     )
-    _persist_task_snapshot(task_id)
+    _persist_new_task(task_id)
     _log(task_id, f"待绑 2FA 账号 {len(account_ids)} 个")
     if missing_ids:
         _log(task_id, f"忽略不存在的账号: {missing_ids}")
@@ -1565,7 +1606,7 @@ def get_logs(platform: str = None, page: int = Query(default=1, ge=1), page_size
         items = s.exec(q.order_by(TaskLog.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
     for item in items:
         item.error = redact_url_credentials(item.error)
-        item.detail_json = redact_url_credentials(item.detail_json)
+        item.detail_json = _json_dumps(_json_loads(item.detail_json, {}), {})
     return {"total": total, "items": items}
 
 
@@ -1621,7 +1662,7 @@ def _task_log_page(task_id: str, since: int = 0, limit: int = 500) -> dict:
             # Legacy records are decoded only on explicit detail/log requests.
             raw = session.exec(select(TaskRunModel.logs_json).where(TaskRunModel.id == task_id)).one()
             all_lines = _json_loads(raw, [])
-            lines = [redact_url_credentials(line) for line in all_lines[since:since + limit]]
+            lines = redact_log_values(all_lines[since:since + limit])
             count = len(all_lines)
         else:
             entries = session.exec(select(TaskRunLogModel.sequence, TaskRunLogModel.line)
@@ -1735,7 +1776,7 @@ def delete_task(task_id: str):
     status = str(snapshot.get("status") or "")
     if status in {"pending", "running"}:
         raise HTTPException(409, "运行中的任务不允许删除，请先停止任务")
-    with _log_io_lock:
+    with _log_write_lock, _log_io_lock:
         flush_task_persistence()
         with Session(engine) as s:
             row = s.get(TaskRunModel, task_id)

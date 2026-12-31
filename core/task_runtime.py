@@ -40,6 +40,10 @@ class NonRetryableRegisterError(RuntimeError):
     retryable = False
 
 
+class FatalPoolRegisterError(NonRetryableRegisterError):
+    """邮箱源配置或可用库存阻止整轮注册。"""
+
+
 class AttemptOutcome(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
@@ -56,6 +60,7 @@ class AttemptResult:
     # 这一轮用的身份（邮箱或手机号）。多轮重试时只有最终结果才落注册记录，
     # 所以身份要跟着结果一起交回去。
     email: str = ""
+    fatal_pool_error: bool = False
 
     @classmethod
     def success(cls) -> "AttemptResult":
@@ -63,9 +68,10 @@ class AttemptResult:
 
     @classmethod
     def failed(
-        cls, message: str, *, retryable: bool = True, email: str = ""
+        cls, message: str, *, retryable: bool = True, email: str = "", fatal_pool_error: bool = False
     ) -> "AttemptResult":
-        return cls(AttemptOutcome.FAILED, redact_url_credentials(message), retryable=retryable, email=email)
+        return cls(AttemptOutcome.FAILED, redact_url_credentials(message), retryable=retryable and not fatal_pool_error,
+                   email=email, fatal_pool_error=fatal_pool_error)
 
     @classmethod
     def skipped(cls, message: str) -> "AttemptResult":
@@ -320,7 +326,12 @@ class RegisterTaskStore:
                     continue
                 if record.updated_at < before:
                     del self._records[task_id]
-            return set(self._records)
+            protected = set(self._records)
+            for record in self._records.values():
+                children = record.meta.get("child_task_ids")
+                if isinstance(children, list):
+                    protected.update(child for child in children if isinstance(child, str) and child)
+            return protected
 
     def log_slice(self, task_id: str, since: int = 0, limit: int = 500) -> dict[str, Any]:
         """Absolute cursors survive tail eviction and client reconnects."""
@@ -447,6 +458,7 @@ class RegisterTaskStore:
 __all__ = [
     "AttemptOutcome",
     "AttemptResult",
+    "FatalPoolRegisterError",
     "NonRetryableRegisterError",
     "RegisterTaskControl",
     "RegisterTaskRecord",

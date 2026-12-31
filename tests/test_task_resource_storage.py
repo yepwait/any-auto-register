@@ -324,6 +324,27 @@ def test_failed_append_commit_preserves_buffer_and_retry_is_exactly_once(storage
     assert tasks._log_pending_bytes == 0
 
 
+def test_append_during_snapshot_write_stays_dirty_even_when_timestamps_match(storage, monkeypatch):
+    engine, store = storage
+    task_id = create_task(store)
+    tasks._log(task_id, "before")
+    updated_at = store.snapshot(task_id)["updated_at"]
+    original = tasks._upsert_task_run
+    def append_during_write(snapshot):
+        tasks._log(task_id, "during")
+        original(snapshot)
+    with monkeypatch.context() as patch:
+        patch.setattr("core.task_runtime.time.time", lambda: updated_at)
+        patch.setattr(tasks, "_upsert_task_run", append_during_write)
+        tasks._persist_task_snapshot(task_id)
+    assert task_id in tasks._dirty_task_ids
+    assert len(tasks._pending_log_lines) == 1
+    tasks.flush_task_persistence()
+    assert task_id not in tasks._dirty_task_ids
+    with Session(engine) as session:
+        assert session.get(TaskRunModel, task_id).log_count == 2
+
+
 def test_batch_finish_flushes_every_accepted_log_before_return(storage, monkeypatch):
     engine, store = storage
     task_id = create_task(store)

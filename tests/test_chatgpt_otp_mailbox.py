@@ -225,6 +225,13 @@ class ResolveProviderTests(unittest.TestCase):
         self.assertEqual(provider._alias_id, alias_id)
         self.assertEqual(reason, "")
 
+    def test_icloud_alias_match_ignores_case_before_microsoft_fallback(self):
+        alias_id = self._add_alias("Relay@icloud.com")
+        with mock.patch.object(ICloudAliasMailProvider, "prime"):
+            provider, reason = resolve_otp_mail_provider("RELAY@ICLOUD.COM", config={"mail_provider": "microsoft"})
+        self.assertEqual(provider._alias_id, alias_id)
+        self.assertEqual(reason, "")
+
     def test_outlook_pool_row_supplies_credentials(self):
         self._add_outlook("legacy@outlook.com")
         mailbox = _StubMailbox(ids=set())
@@ -309,13 +316,19 @@ class ResolveProviderTests(unittest.TestCase):
     def test_global_microsoft_only_describes_microsoft_addresses_or_metadata(self):
         config = {"mail_provider": "microsoft"}
         with mock.patch("core.base_mailbox.create_mailbox") as factory:
-            for address in ("name@gmail.com", "direct@icloud.com", "user@outlook.com.example.org"):
+            for address in ("name@gmail.com", "direct@icloud.com", "user@outlook.com.example.org",
+                            "outlook.com", "invalid", "name@hotmail.co.uk.invalid"):
                 provider, reason = resolve_otp_mail_provider(address, config=config)
                 self.assertIsNone(provider)
                 self.assertIn("没有匹配", reason)
                 self.assertNotIn("微软", reason)
             for address, extra in (("name@HOTMAIL.COM", {}), ("name@live.com", {}),
+                                   ("name@outlook.jp", {}), ("name@OUTLOOK.DE", {}),
+                                   ("name@hotmail.co.uk", {}), ("name@live.co.uk", {}),
+                                   ("name@windowslive.com", {}), ("name@passport.com", {}),
                                    ("name@custom.org", {"mail_provider": "outlook"}),
+                                   ("name@custom.org", {"account_type": "mailapi_url"}),
+                                   ("name@custom.org", {"outlook_account_type": "MAILAPI_URL"}),
                                    ("name@custom.org", {"outlook_account_type": "microsoft_oauth"})):
                 provider, reason = resolve_otp_mail_provider(address, config=config, account_extra=extra)
                 self.assertIsNone(provider)

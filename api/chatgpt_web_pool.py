@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from api import tasks
 from core.config_store import config_store
-from core.task_runtime import NonRetryableRegisterError, StopTaskRequested
+from core.db import retry_sqlite_locked
+from core.task_runtime import FatalPoolRegisterError, StopTaskRequested
 from services import chatgpt_web_pool as service
 from services import web_pool_events as events
 
@@ -126,7 +127,7 @@ def _register_one(parent_id: str, settings: service.WebPoolSettings, control) ->
     snapshot = tasks._get_task_snapshot(child_id)
     meta = snapshot.get("meta") or {}
     if meta.get("non_retryable"):
-        raise NonRetryableRegisterError(meta.get("fatal_reason") or "子任务报告不可重试的注册错误")
+        raise FatalPoolRegisterError(meta.get("fatal_reason") or "子任务报告邮箱池或配置错误")
     control.checkpoint()
     if snapshot["status"] == "failed":
         raise service.PoolError("注册子任务异常中断，请检查子任务详情")
@@ -172,7 +173,7 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
 
     try:
         tasks._task_store.mark_running(task_id)
-        tasks._persist_task_snapshot(task_id)
+        retry_sqlite_locked(tasks._persist_task_snapshot, task_id)
         result = service.replenish(
             settings, control=control, log=lambda text: tasks._log(task_id, text),
             register=lambda config, switch: _register_one(task_id, config, switch),
@@ -215,16 +216,10 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
                                                "outcome": outcome})
         tasks._task_store.finish(task_id, status=status, success=result.success, registered=result.attempts,
                                  skipped=result.skipped, errors=result.errors, error_count=result.error_count)
-        try:
-            tasks._log(task_id, f"[Web 号池结束] {result.reason}；已确认可用 {result.success}，注册尝试 {result.registrations}")
-            tasks._persist_task_snapshot(task_id)
-        except Exception:
-            # Preserve terminal state for the task writer and event recovery.
-            with tasks._log_io_lock:
-                tasks._dirty_task_ids.add(task_id)
-            return
+        tasks._log(task_id, f"[Web 号池结束] {result.reason}；已确认可用 {result.success}，注册尝试 {result.registrations}")
+        tasks._persist_batch_progress(task_id)
         if trigger == "webhook":
-            failed = status == "failed" or bool(result.errors)
+            failed = status == "failed"
             no_need = False
             if not failed and result.snapshot is not None:
                 try:
@@ -237,8 +232,11 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
                             failed=failed, budget_exhausted=result.budget_exhausted,
                             refill_latched=result.refill_started and not no_need, reason=result.reason)
             events.wake()
-        elif result.non_retryable and settings.enabled and should_continue():
-            events.pause_after_registration_error(settings, result.reason)
+        elif settings.enabled and should_continue():
+            if result.non_retryable:
+                events.pause_after_registration_error(settings, result.reason)
+            elif outcome == "completed" and result.snapshot and service.target_reached(settings, result.snapshot):
+                events.resume_after_target_reached(settings)
         tasks.cleanup_finished_tasks()
 
 
@@ -263,7 +261,7 @@ def enqueue(*, trigger="schedule", background_tasks: BackgroundTasks | None = No
         )
         tasks._task_store.set_progress(task_id, "0/不限" if settings.max_attempts_per_run == 0 else f"0/{settings.max_attempts_per_run}")
         try:
-            tasks._persist_task_snapshot(task_id)
+            retry_sqlite_locked(tasks._persist_task_snapshot, task_id)
             tasks._log(task_id, "Web 号池独立巡检：先读取远端图片额度；不足才补传/注册，不接手机短信、不补 RT")
         except Exception:
             tasks._task_store.finish(task_id, status="failed", success=0, registered=0, skipped=0,
@@ -279,7 +277,7 @@ def enqueue(*, trigger="schedule", background_tasks: BackgroundTasks | None = No
     except Exception:
         tasks._task_store.finish(task_id, status="failed", success=0, registered=0, skipped=0,
                                  errors=["后台线程启动失败，实时待办保留等待重试"])
-        tasks._persist_task_snapshot(task_id)
+        tasks._persist_batch_progress(task_id)
         raise
     return {"triggered": True, "task_id": task_id}
 

@@ -1,8 +1,9 @@
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 import json
 import sqlite3
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -281,6 +282,33 @@ def test_historical_log_reads_mask_urls_without_rewriting_history(database):
         assert session.exec(select(db.TaskLog.error)).one() == message
 
 
+def test_json_columns_mask_after_decoding_and_preserve_other_values(database):
+    unsafe = 'http://fixture:a/"b?c#d@proxy.example:8899'
+    masked = "http://***:***@proxy.example:8899"
+    other = ["https://chatgpt.com", "alice@outlook.com", None, 12, True]
+    meta = {"entries": [*other, {"proxy": unsafe}]}
+    expected = {"entries": [*other, {"proxy": masked}]}
+    with Session(database) as session:
+        session.add(db.TaskRunModel(id="old", platform="test", logs_json=json.dumps([unsafe]),
+                                    errors_json=json.dumps([unsafe]), meta_json=json.dumps(meta)))
+        session.add(db.TaskLog(platform="test", email="mail@example.org", status="failed", detail_json=json.dumps(meta)))
+        session.commit()
+    tasks._save_task_log("test", "mail@example.org", "failed", error=None, detail=meta)
+    tasks._task_store.create("new", platform="test", source="manual", total=1, meta=meta)
+    tasks._persist_task_snapshot("new")
+    with Session(database) as session:
+        assert json.loads(session.get(db.TaskRunModel, "new").meta_json) == expected
+        assert json.loads(session.get(db.TaskLog, 2).detail_json) == expected
+    assert tasks._get_task_snapshot("new")["meta"] == expected
+    assert all(item["meta"] == expected for item in tasks._list_persisted_tasks())
+    snapshot = tasks._get_persisted_task("old")
+    assert snapshot["meta"] == expected and snapshot["logs"] == snapshot["errors"] == [masked]
+    assert tasks._task_log_page("old")["logs"] == [masked]
+    for record in tasks.get_logs(page=1, page_size=10)["items"]:
+        assert json.loads(record.detail_json) == expected
+        assert record.error == ""
+
+
 def test_log_flush_failure_after_commit_keeps_completed_batch_and_retries(database, monkeypatch):
     monkeypatch.setattr(tasks, "_log_writer_running", False)
     original = tasks._flush_task_logs
@@ -324,3 +352,124 @@ def test_failed_admission_releases_task_capacity_and_never_runs_job(database, mo
     assert not tasks._task_store.has_active()
     assert tasks._task_store.snapshot("new")["status"] == "failed"
     assert "new" in tasks._dirty_task_ids
+
+
+def test_account_commit_is_not_repeated_or_requeued_on_history_error(database, monkeypatch):
+    from core.base_platform import Account
+    from core.base_mailbox import MailboxAccount
+
+    mailbox = Mock(_last_account=MailboxAccount(email="example@outlook.com"))
+    platform = Mock(mailbox=mailbox)
+    platform.register.return_value = Account(platform="chatgpt", email=mailbox._last_account.email, password="pw")
+    monkeypatch.setattr("core.registry.get", lambda name: Mock(return_value=platform))
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", Mock(return_value=mailbox))
+    monkeypatch.setattr(tasks, "_save_task_log", Mock(side_effect=locked()))
+    monkeypatch.setattr(db.time, "sleep", Mock())
+    monkeypatch.setattr(proxy_pool.proxy_pool, "report_fail", Mock())
+    original = db.save_account
+    def save(account):
+        if writer.call_count == 1:
+            raise locked()
+        return original(account)
+    writer = Mock(side_effect=save)
+    monkeypatch.setattr(db, "save_account", writer)
+    tasks._task_store.create("register", platform="chatgpt", source="manual", total=1)
+    tasks._run_register("register", tasks.RegisterTaskRequest(platform="chatgpt", proxy=PROXY))
+    snapshot = tasks._get_persisted_task("register")
+    assert snapshot["success"] == 1 and not snapshot["errors"]
+    assert "任务历史写入失败" in str(snapshot) and "sensitive" not in str(snapshot)
+    assert writer.call_count == 2
+    platform.register.assert_called_once()
+    mailbox.requeue_account.assert_not_called()
+    proxy_pool.proxy_pool.report_fail.assert_not_called()
+    with Session(database) as session:
+        assert session.exec(select(db.AccountModel.email)).all() == [mailbox._last_account.email]
+
+
+def test_async_history_error_warns_without_replacing_result(database, monkeypatch):
+    pending = Future()
+    monkeypatch.setattr(tasks, "_save_task_log", Mock(return_value=pending))
+    snapshot = run_backfill(database, monkeypatch)
+    assert snapshot["success"] == 1
+    pending.set_exception(locked())
+    tasks.flush_task_persistence()
+    saved = tasks._get_persisted_task("batch")
+    assert saved["success"] == 1 and not saved["errors"]
+    assert "[WARN] 任务历史写入失败" in str(saved) and "sensitive" not in str(saved)
+
+
+def test_history_write_error_does_not_hide_backfill_reason(database, monkeypatch):
+    monkeypatch.setattr(tasks, "_save_task_log", Mock(side_effect=locked()))
+    failure = Mock(return_value=BackfillResult(success=False, error_message="原始失败"))
+    result = run_backfill(database, monkeypatch, backfill=failure)
+    assert result["errors"] == ["row-1@example.org: 原始失败"]
+    assert "[WARN] 任务历史写入失败" in str(result) and "sensitive" not in str(result)
+
+
+def test_history_write_error_preserves_skip(database, monkeypatch):
+    monkeypatch.setattr(tasks, "_save_task_log", Mock(side_effect=locked()))
+    monkeypatch.setattr("core.registry.get", Mock())
+    record = tasks._task_store.create("skipped", platform="chatgpt", source="manual", total=1)
+    record.control.request_skip_current()
+    tasks._run_register(record.id, tasks.RegisterTaskRequest(platform="chatgpt"))
+    snapshot = tasks._get_persisted_task(record.id)
+    assert snapshot["skipped"] == 1 and snapshot["errors"] == []
+    assert "[WARN] 任务历史写入失败" in str(snapshot)
+
+
+def test_bind_retries_only_local_writes_and_keeps_success_on_history_failure(database, monkeypatch):
+    from fastapi import BackgroundTasks
+    from platforms.chatgpt.protocol.two_factor import TwoFactorBindResult
+    from services import chatgpt_two_factor
+    import asyncio
+
+    with Session(database) as session:
+        session.add(db.AccountModel(id=1, platform="chatgpt", email="user@example.org", password="pw"))
+        session.commit()
+    bind = Mock(return_value=TwoFactorBindResult(ok=True, secret="sample"))
+    monkeypatch.setattr(chatgpt_two_factor, "bind_account_two_factor", bind)
+    monkeypatch.setattr(tasks, "_save_task_log", Mock(side_effect=locked()))
+    monkeypatch.setattr(db.time, "sleep", Mock())
+    writes = {"INSERT INTO task_runs": 0, "UPDATE accounts": 0}
+    def fail_first(connection, cursor, statement, params, context, many):
+        for prefix in writes:
+            if statement.startswith(prefix):
+                writes[prefix] += 1
+                if writes[prefix] == 1:
+                    raise locked()
+    event.listen(database, "before_cursor_execute", fail_first)
+    background = BackgroundTasks()
+    job = tasks._create_bind_2fa_task(tasks.Bind2faTaskRequest(account_ids=[1]), background)
+    asyncio.run(background())
+    assert list(writes.values()) == [2, 2]
+    bind.assert_called_once()
+    assert tasks._get_persisted_task(job["task_id"])["success"] == 1
+    with Session(database) as session:
+        assert session.get(db.AccountModel, 1).get_extra()["totp_secret"] == "sample"
+
+
+def test_readers_see_pending_log_while_sqlite_commit_waits(database, monkeypatch):
+    tasks._task_store.create("busy", platform="fake", source="manual", total=1)
+    tasks._persist_task_snapshot("busy")
+    entered = threading.Event()
+    release = threading.Event()
+    def block(connection, cursor, statement, params, context, many):
+        if statement.startswith("INSERT INTO task_run_logs"):
+            entered.set()
+            assert release.wait(5)
+    event.listen(database, "before_cursor_execute", block)
+    monkeypatch.setattr(tasks, "_log_writer_running", False)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(tasks._log, "busy", "first")
+        try:
+            assert entered.wait(2)
+            reader = executor.submit(tasks._task_log_page, "busy")
+            assert reader.result(timeout=1)["logs"][0].endswith("first")
+            monkeypatch.setattr(tasks, "_log_writer_running", True)
+            tasks._log("busy", "second")
+        finally:
+            release.set()
+        writer.result(timeout=2)
+    tasks.flush_task_persistence()
+    assert [line.split()[-1] for line in tasks._get_persisted_task("busy")["logs"]] == ["first", "second"]
+    assert tasks._log_pending_bytes == 0

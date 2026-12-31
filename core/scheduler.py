@@ -97,8 +97,10 @@ class Scheduler:
             protected = tasks._task_store.prepare_history_cleanup(
                 keep=tasks._dirty_task_ids, before=time.time() - 300
             )
-        protected.add(status()["active_task_id"])
-        return prune_task_history(engine, policy, protected_ids=protected)
+        active_id = status()["active_task_id"]
+        if active_id:
+            protected.add(active_id)
+        return prune_task_history(engine, policy, protected_ids=protected, should_continue=lambda: self._running)
 
     def _loop(self):
         while self._running:

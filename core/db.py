@@ -215,7 +215,7 @@ class ProxyModel(SQLModel, table=True):
 
 def save_account(account) -> 'AccountModel':
     """从 base_platform.Account 存入数据库（同平台同邮箱则更新）"""
-    with Session(engine) as session:
+    with Session(engine, expire_on_commit=False) as session:
         existing = session.exec(
             select(AccountModel)
             .where(AccountModel.platform == account.platform)
@@ -232,7 +232,6 @@ def save_account(account) -> 'AccountModel':
             existing.updated_at = _utcnow()
             session.add(existing)
             session.commit()
-            session.refresh(existing)
             return existing
         m = AccountModel(
             platform=account.platform,
@@ -247,7 +246,6 @@ def save_account(account) -> 'AccountModel':
         )
         session.add(m)
         session.commit()
-        session.refresh(m)
         return m
 
 
@@ -255,6 +253,7 @@ def _migrate_outlook_accounts_schema() -> None:
     if engine.url.get_backend_name() != "sqlite":
         return
     with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_accounts_lower_email ON accounts(lower(email))")
         rows = conn.exec_driver_sql("PRAGMA table_info('outlook_accounts')").fetchall()
         if not rows:
             return

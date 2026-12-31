@@ -1,5 +1,6 @@
 """Zero-count policies and result presentation, fully isolated/offline."""
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +12,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from api import chatgpt_web_pool as api, tasks
 from core import db
-from core.task_runtime import NonRetryableRegisterError, RegisterTaskControl, RegisterTaskStore, StopTaskRequested
+from core.task_runtime import FatalPoolRegisterError, NonRetryableRegisterError, RegisterTaskControl, RegisterTaskStore, StopTaskRequested
 from services import chatgpt_web_pool as pool, web_pool_events as events
 
 
@@ -76,10 +77,11 @@ def test_unlimited_attempts_still_stops_at_nonzero_consecutive_limit():
 
 
 def test_non_retryable_error_stops_immediately_even_with_three_zero_limits(isolated):
-    register = Mock(side_effect=[NonRetryableRegisterError("配置错误"), AssertionError("retried")])
+    register = Mock(side_effect=[FatalPoolRegisterError("配置错误"), AssertionError("retried")])
     result = run(settings(delay_seconds=5), register)
     assert result.non_retryable and "配置错误" in result.reason
-    assert result.attempts == result.registrations == register.call_count == 1
+    assert result.attempts == register.call_count == 1
+    assert result.registrations == pool.daily_used() == 0
     assert result.error_count == 1 and isolated.clock.waits == []
 
 
@@ -102,13 +104,18 @@ def test_webhook_empty_pool_propagates_to_parent_then_recovers_on_next_schedule(
     monkeypatch.setattr(AuthFlow, "warmup", warmup)
     monkeypatch.setattr(pool.WebPoolClient, "snapshot", Mock(side_effect=[snapshot(0), snapshot(0), snapshot(101)]))
     events.accept(config)
+    state = events._load()
+    state["refill_latched"] = True
+    events._save(state)
     background = BackgroundTasks()
     parent_id = api.dispatch_pending_trigger(background_tasks=background)["task_id"]
     events.accept(config, event_id="during")
     asyncio.run(background())
     parent = tasks._get_persisted_task(parent_id)
     assert parent["status"] == "failed" and parent["meta"]["outcome"] == "non_retryable"
-    assert parent["meta"]["registrations"] == parent["error_count"] == 1
+    assert parent["meta"]["refill_latched"]
+    assert parent["meta"]["registrations"] == pool.daily_used() == 0
+    assert parent["registered"] == parent["error_count"] == 1
     assert "没有可用邮箱" in parent["meta"]["reason"]
     assert any("已中止" in line for line in parent["logs"])
     child_id, = parent["meta"]["child_task_ids"]
@@ -122,6 +129,7 @@ def test_webhook_empty_pool_propagates_to_parent_then_recovers_on_next_schedule(
     state = events.status()
     assert state["status"] == "paused" and not state["pending"] and not state["active_task_id"]
     events.accept(config, event_id="later")
+    assert events.status()["reason"] == state["reason"]
     assert events.pending_state(config, now=state["last_finished_at"] + 299) is None
     assert events.pending_state(config, now=state["last_finished_at"] + 301)
     with Session(db.engine) as session:
@@ -133,6 +141,7 @@ def test_webhook_empty_pool_propagates_to_parent_then_recovers_on_next_schedule(
     check.assert_called_once()
     warmup.assert_called_once()
     assert tasks._get_persisted_task(next_id)["status"] == "done"
+    assert events.status()["next_attempt_at"] == 0 and events.status()["pending"]
     with Session(db.engine) as session:
         assert session.get(db.OutlookAccountModel, 1).status == "available"
 
@@ -157,7 +166,7 @@ def test_late_skip_does_not_hide_fatal_child_result(monkeypatch):
         tasks._task_store.finish(child_id, status="done", success=0, skipped=0, errors=["邮箱池耗尽"])
         task_control.request_skip_current()
     monkeypatch.setattr(tasks, "_run_register", fail_and_skip)
-    with pytest.raises(NonRetryableRegisterError, match="邮箱池耗尽"):
+    with pytest.raises(FatalPoolRegisterError, match="邮箱池耗尽"):
         api._register_one(parent.id, settings(), parent.control)
 
 
@@ -166,13 +175,14 @@ def test_fatal_run_prevents_immediate_webhook_reentry_and_allows_manual_recovery
     config = settings(enabled=True)
     pool.save_settings(config)
     events.accept(config, event_id="before")
-    register = Mock(side_effect=[NonRetryableRegisterError("邮箱已耗尽"), AssertionError("retried")])
+    register = Mock(side_effect=[FatalPoolRegisterError("邮箱已耗尽"), AssertionError("retried")])
     monkeypatch.setattr(api, "_register_one", register)
     background = BackgroundTasks()
     api.enqueue(trigger=trigger, background_tasks=background)
     asyncio.run(background())
     assert not events.status()["pending"]
     events.accept(config, event_id="after")
+    assert "邮箱已耗尽" in events.status()["reason"]
     assert not api.dispatch_pending_trigger(background_tasks=BackgroundTasks())["triggered"]
     assert register.call_count == 1
     monkeypatch.setattr(pool.WebPoolClient, "snapshot", Mock(return_value=snapshot(100)))
@@ -180,6 +190,104 @@ def test_fatal_run_prevents_immediate_webhook_reentry_and_allows_manual_recovery
     next_run = api.enqueue(trigger="manual", background_tasks=background)
     asyncio.run(background())
     assert tasks._get_persisted_task(next_run["task_id"])["status"] == "done"
+    assert events.pending_state(config)["status"] == "pending"
+    assert events.status()["next_attempt_at"] == 0
+
+
+@pytest.mark.parametrize("failure", ["phone", "missing_token", "late_missing_token"])
+def test_single_account_failure_penalizes_proxy_and_reaches_normal_limit(isolated, monkeypatch, failure):
+    from platforms.chatgpt.plugin import ChatGPTPlatform
+    from platforms.chatgpt.protocol.auth_flow import AuthFlow, PhoneVerificationRequiredError
+    from core.base_mailbox import OutlookMailbox
+
+    config = settings(enabled=True, max_consecutive_failures=2)
+    pool.save_settings(config)
+    isolated.saved.update(mail_provider="microsoft", mail_import_source="outlook")
+    with Session(db.engine) as session:
+        for index in range(2):
+            session.add(db.OutlookAccountModel(email=f"fresh{index}@outlook.com", password="fixture"))
+        session.commit()
+    proxies = ["http://first.invalid:1234", "http://second.invalid:1234"]
+    report = Mock()
+    monkeypatch.setattr("core.registry.get", lambda name: ChatGPTPlatform)
+    monkeypatch.setattr("core.proxy_pool.proxy_pool.get_next", Mock(side_effect=proxies))
+    monkeypatch.setattr("core.proxy_pool.proxy_pool.report_fail", report)
+    monkeypatch.setattr("platforms.chatgpt.protocol.auth_flow.create_http_session", Mock())
+    monkeypatch.setattr(OutlookMailbox, "get_current_ids", Mock(return_value=set()))
+    def attempt(flow, provider):
+        provider.preflight()
+        flow.result.email = provider.create_mailbox()
+        if failure == "phone":
+            raise PhoneVerificationRequiredError()
+        if failure == "late_missing_token":
+            flow.result.session_token = "temporary"
+            raise RuntimeError("late failure")
+        return flow.result
+    monkeypatch.setattr(AuthFlow, "run_register", attempt)
+    background = BackgroundTasks()
+    parent_id = api.enqueue(trigger="schedule", background_tasks=background)["task_id"]
+    asyncio.run(background())
+    parent = tasks._get_persisted_task(parent_id)
+    assert parent["meta"]["outcome"] == "failed" and "连续失败" in parent["meta"]["reason"]
+    assert parent["error_count"] == pool.daily_used() == 2
+    assert [call.args[0] for call in report.call_args_list] == proxies
+    assert events.status()["status"] == "idle"
+    for child_id in parent["meta"]["child_task_ids"]:
+        child = tasks._get_persisted_task(child_id)
+        assert not child["meta"].get("non_retryable")
+        assert ("phone challenge" if failure == "phone" else "access_token") in child["errors"][0]
+    with Session(db.engine) as session:
+        assert [session.get(db.OutlookAccountModel, index).status for index in (1, 2)] == ["failed", "failed"]
+
+
+def test_single_nonretryable_callback_does_not_open_pool_circuit():
+    result = run(settings(max_consecutive_failures=2), Mock(side_effect=NonRetryableRegisterError("单号缺 AT")))
+    assert result.attempts == result.registrations == result.error_count == 2
+    assert not result.non_retryable
+
+
+def test_empty_pool_refund_preserves_prior_usage_and_new_utc_day(monkeypatch, isolated):
+    config = settings(daily_registration_limit=2)
+    assert pool.reserve_registration(config)
+    result = run(config, Mock(side_effect=FatalPoolRegisterError("空池")))
+    assert result.non_retryable and pool.daily_used() == 1
+    def next_day(*args):
+        monkeypatch.setattr(pool, "today", lambda: "2030-01-01")
+        assert pool.reserve_registration(config)
+        raise FatalPoolRegisterError("空池")
+    assert run(config, next_day).non_retryable
+    assert pool.daily_used() == 1
+
+
+@pytest.mark.parametrize("trigger", ["schedule", "manual", "webhook"])
+def test_cooldown_survives_exhausted_final_snapshot_retries(monkeypatch, trigger):
+    config = settings(enabled=True)
+    pool.save_settings(config)
+    events.accept(config)
+    monkeypatch.setattr(tasks, "_log_writer_running", True)
+    monkeypatch.setattr(api, "_register_one", Mock(side_effect=FatalPoolRegisterError("空池")))
+    monkeypatch.setattr(db.time, "sleep", Mock())
+    original = tasks._persist_task_snapshot
+    counts = {"pending": 0, "running": 0, "failed": 0}
+    def persist(task_id):
+        state = tasks._task_store.snapshot(task_id)["status"]
+        counts[state] += 1
+        if state == "failed" or counts[state] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        original(task_id)
+    monkeypatch.setattr(tasks, "_persist_task_snapshot", persist)
+    background = BackgroundTasks()
+    if trigger == "webhook":
+        job = api.dispatch_pending_trigger(background_tasks=background)
+    else:
+        job = api.enqueue(trigger=trigger, background_tasks=background)
+    asyncio.run(background())
+    assert counts == {"pending": 2, "running": 2, "failed": 3}
+    assert job["task_id"] in tasks._dirty_task_ids
+    assert events.status()["status"] == "paused" and "空池" in events.status()["reason"]
+    monkeypatch.setattr(tasks, "_persist_task_snapshot", original)
+    tasks.flush_task_persistence()
+    assert tasks._get_persisted_task(job["task_id"])["meta"]["non_retryable"]
 
 
 def test_unlimited_failures_still_stops_at_finite_attempt_limit():

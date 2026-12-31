@@ -19,9 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlmodel import Session, select
 
 from core.config_store import config_store
-from core.db import AccountModel, engine
+from core.db import AccountModel, engine, retry_sqlite_locked
 from core.proxy_utils import redact_url_credentials
-from core.task_runtime import NonRetryableRegisterError, SkipCurrentAttemptRequested, StopTaskRequested
+from core.task_runtime import FatalPoolRegisterError, NonRetryableRegisterError, SkipCurrentAttemptRequested, StopTaskRequested
 from services.account_locks import get_account_lock
 from services.chatgpt_account_purpose import is_web_pool_account, web_access_token, credential_fingerprint
 
@@ -123,19 +123,27 @@ def today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def daily_used() -> int:
-    if config_store.get(PREFIX + "budget_date", "") != today():
+def daily_used(day: str | None = None) -> int:
+    if config_store.get(PREFIX + "budget_date", "") != (day or today()):
         return 0
     return max(0, int(config_store.get(PREFIX + "budget_used", "0")))
 
 
-def reserve_registration(settings: WebPoolSettings) -> bool:
+def reserve_registration(settings: WebPoolSettings, *, day: str | None = None) -> bool:
     with _budget_lock:
-        used = daily_used()
+        day = day or today()
+        used = daily_used(day)
         if settings.daily_registration_limit > 0 and used >= settings.daily_registration_limit:
             return False
-        config_store.set_many({PREFIX + "budget_date": today(), PREFIX + "budget_used": str(used + 1)})
+        config_store.set_many({PREFIX + "budget_date": day, PREFIX + "budget_used": str(used + 1)})
         return True
+
+
+def _release_registration(day: str) -> None:
+    with _budget_lock:
+        used = daily_used(day)
+        if used:
+            retry_sqlite_locked(config_store.set_many, {PREFIX + "budget_used": str(used - 1)})
 
 
 def _quota(value) -> int:
@@ -653,7 +661,8 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
         attempt_id = None
         try:
             if candidate is None:
-                if not reserve_registration(settings):
+                budget_day = today()
+                if not reserve_registration(settings, day=budget_day):
                     result.attempts -= 1
                     result.reason = "达到每日注册尝试上限（UTC）"
                     result.budget_exhausted = True
@@ -661,7 +670,22 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
                 result.registrations += 1
                 progress(result)
                 log("[Web 注册] 邮箱注册，仅取 Web AT；禁止手机接码、Codex OAuth 和全局自动上传")
-                account_id = register(settings, control)
+                try:
+                    account_id = register(settings, control)
+                except FatalPoolRegisterError as exc:
+                    result.registrations -= 1
+                    result.non_retryable = True
+                    result.reason = f"不可重试，已中止本轮补号：{redact_url_credentials(exc)}"
+                    result.add_error(result.reason)
+                    log(f"[FAIL] {result.reason}")
+                    try:
+                        _release_registration(budget_day)
+                    except Exception as error:
+                        log(f"[WARN] 未能退回本次注册额度（{type(error).__name__}）")
+                    break
+                except NonRetryableRegisterError as exc:
+                    log(f"[FAIL] 单号注册失败：{redact_url_credentials(exc)}")
+                    account_id = None
                 control.checkpoint()
                 if account_id is None:
                     failures += 1
@@ -705,12 +729,6 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
             log("[SKIP] 跳过本次操作；已注册账号仍保留本地")
         except QuotaUnavailable:
             raise
-        except NonRetryableRegisterError as exc:
-            result.non_retryable = True
-            result.reason = f"不可重试，已中止本轮补号：{redact_url_credentials(exc)}"
-            result.add_error(result.reason)
-            log(f"[FAIL] {result.reason}")
-            break
         except PoolError as exc:
             result.add_error(str(exc))
             result.reason = "远端查询/上传未确认，停止本轮以免重复注册"

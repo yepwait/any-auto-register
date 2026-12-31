@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from core.config_store import config_store
+from core.db import retry_sqlite_locked
 
 STATE_KEY = "chatgpt_web_pool_trigger_state"
 SECRET_KEY = "chatgpt_web_pool_trigger_secret"
@@ -79,7 +80,7 @@ def _load() -> dict[str, Any]:
 
 
 def _save(state: dict[str, Any]) -> None:
-    config_store.set_many({STATE_KEY: json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+    retry_sqlite_locked(config_store.set_many, {STATE_KEY: json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
 
 
 def status() -> dict[str, Any]:
@@ -131,8 +132,10 @@ def accept(settings, *, event_id: str = "", now: float | None = None) -> dict[st
             # bounded retry series, never events within the cooldown window.
             if state["failure_runs"] >= MAX_RETRY_RUNS and now >= state["next_attempt_at"]:
                 state["failure_runs"] = 0
-            state["status"] = "pending" if now >= state["next_attempt_at"] else "cooldown"
-            state["reason"] = "实时通知已保存，等待额度复核"
+            if now >= state["next_attempt_at"]:
+                state.update(status="pending", reason="实时通知已保存，等待额度复核")
+            elif state["status"] != "paused":
+                state["status"] = "cooldown"
         if digest:
             recent.append({"digest": digest, "at": now})
         state["recent_events"] = recent[-MAX_RECENT_EVENTS:]
@@ -206,6 +209,20 @@ def pause_after_registration_error(settings, reason: str) -> None:
                      refill_latched=False, last_finished_at=now, reason=reason[:240],
                      next_attempt_at=max(state["next_attempt_at"], now + NON_RETRYABLE_COOLDOWN))
         _save(state)
+
+
+def resume_after_target_reached(settings) -> None:
+    with lock:
+        state = _load()
+        if state["status"] != "paused" or state["active_task_id"]:
+            return
+        if state["fingerprint"] not in ("", settings_fingerprint(settings)):
+            return
+        state.update(status="pending" if state["pending"] else "idle", next_attempt_at=0.0,
+                     reason="号池已达标，实时通知已恢复", failure_runs=0, refill_latched=False)
+        _save(state)
+        if state["pending"]:
+            wake()
 
 
 def complete(task_id: str, *, reached: bool, stopped: bool = False,

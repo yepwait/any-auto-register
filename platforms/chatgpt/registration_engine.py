@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from core.base_mailbox import BaseMailbox
-from core.task_runtime import TaskInterruption
+from core.task_runtime import FatalPoolRegisterError, TaskInterruption
 from platforms.chatgpt.protocol import AuthFlow, AuthResult, Config
 from platforms.chatgpt.protocol.auth_flow import PhoneVerificationRequiredError
 from platforms.chatgpt.protocol.mailbox_adapter import MailboxProviderAdapter
@@ -152,7 +152,7 @@ class ChatGPTRegistrationEngine:
             # 协议中的兜底分支可能吞掉异常，正常返回也必须检查持久标记。
             if self.web_only and getattr(flow, "_phone_verification_required", False):
                 raise PhoneVerificationRequiredError()
-        except TaskInterruption:
+        except (TaskInterruption, FatalPoolRegisterError):
             raise
         except Exception as exc:
             registration = self._salvage(flow, exc)
@@ -467,7 +467,7 @@ class ChatGPTRegistrationEngine:
                 email=getattr(result, "bound_email", "") or result.email or self.email,
                 password=result.password or self.password,
                 error_message=str(exc),
-                retryable=retryable and not (web_missing_at and (has_credentials or phone_required)),
+                retryable=retryable and not phone_required and not (web_missing_at and has_credentials),
             )
 
         needs_refresh_token = self.mode == REGISTRATION_MODE_REFRESH_TOKEN

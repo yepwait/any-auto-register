@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -128,7 +129,9 @@ def test_scheduler_protects_active_event_and_in_memory_records(storage, monkeypa
     monkeypatch.setattr(tasks, "_dirty_task_ids", {"unflushed"})
     monkeypatch.setattr(web_pool_events, "status", Mock(return_value={"active_task_id": "event"}))
     monkeypatch.setenv("APP_TASK_HISTORY_DAYS", "10")
-    scheduler.Scheduler().prune_history()
+    worker = scheduler.Scheduler()
+    worker._running = True
+    worker.prune_history()
     assert values(storage, db.TaskRunModel.id) == ["cached", "event", "unflushed"]
     assert not tasks._task_store.exists("expired")
     assert tasks._task_store.exists("unflushed")
@@ -148,3 +151,106 @@ def test_failed_transaction_rolls_back_its_lines_and_later_resumes(storage):
     assert len(values(storage, db.TaskRunLogModel.sequence)) == 5
     assert prune_task_history(storage, HistoryPolicy())["task_run_logs"] == 5
     assert not values(storage, db.TaskRunModel.id)
+
+
+@pytest.mark.parametrize("age", [1, 90])
+def test_default_dual_limits_use_bounded_index_searches(storage, age):
+    stamp = (datetime.now(timezone.utc) - timedelta(days=age)).replace(tzinfo=None).isoformat(sep=" ")
+    with storage.begin() as connection:
+        connection.exec_driver_sql("""
+            WITH RECURSIVE seq(num) AS (SELECT 1 UNION ALL SELECT num+1 FROM seq WHERE num < 10003)
+            INSERT INTO task_runs (id,platform,source,status,total,progress,success,registered,skipped,error,
+                meta_json,logs_json,log_count,error_count,logs_version,errors_json,cashier_urls_json,control_json,created_at,updated_at)
+            SELECT printf('job%06d',num),'mock','manual','done',1,'1/1',1,1,0,'','{}','[]',1,0,1,'[]','[]','{}',?,? FROM seq
+        """, (stamp, stamp))
+        connection.exec_driver_sql("""
+            INSERT INTO task_run_logs (task_id,sequence,line,created_at) SELECT id,0,'example',created_at FROM task_runs
+        """)
+        connection.exec_driver_sql("""
+            WITH RECURSIVE seq(num) AS (SELECT 1 UNION ALL SELECT num+1 FROM seq WHERE num < 50004)
+            INSERT INTO task_logs (platform,email,status,error,detail_json,created_at)
+            SELECT 'mock','local','success','','{}',? FROM seq
+        """, (stamp,))
+    with Session(storage) as session:
+        add_run(session, "active", status="running", age=0)
+        session.commit()
+    plans = []
+    queries = []
+    def explain(connection, cursor, statement, params, context, many):
+        if statement.startswith(("SELECT", "DELETE")):
+            queries.append(statement)
+            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, params))
+    event.listen(storage, "before_cursor_execute", explain)
+    counts = prune_task_history(storage, HistoryPolicy(), protected_ids={"active"})
+    event.remove(storage, "before_cursor_execute", explain)
+    if age == 1:
+        assert counts == {"task_runs": 3, "task_run_logs": 3, "task_logs": 4}
+    else:
+        assert counts == {"task_runs": 1000, "task_run_logs": 1000, "task_logs": 5000}
+    assert all("SCAN " not in plan and "USE TEMP B-TREE" not in plan for plan in plans), plans
+    for table in ("task_runs", "task_logs"):
+        assert any(f"SEARCH {table}" in line and f"ix_{table}_retention" in line and "<" in line for line in plans)
+    assert any("SEARCH task_run_logs USING INTEGER PRIMARY KEY" in line for line in plans)
+    assert any("SEARCH task_run_logs" in line and "task_id=?" in line for line in plans)
+    assert all("ORDER BY" not in sql for sql in queries if sql.startswith("DELETE FROM task_run"))
+
+
+def test_stop_between_transactions_keeps_later_batches_and_logs(storage):
+    with Session(storage) as session:
+        add_run(session, "old", lines=10)
+        add_log(session, "old", age=90)
+        session.commit()
+    running = True
+    def stop_after_first_commit(connection):
+        nonlocal running
+        running = False
+    event.listen(storage, "commit", stop_after_first_commit)
+    policy = HistoryPolicy(batch_size=2)
+    counts = prune_task_history(storage, policy, should_continue=lambda: running)
+    assert counts == {"task_runs": 0, "task_run_logs": 2, "task_logs": 0}
+    assert not any(prune_task_history(storage, policy, should_continue=lambda: False).values())
+    assert len(values(storage, db.TaskRunLogModel.sequence)) == 8
+    assert values(storage, db.TaskLog.email) == ["old"]
+
+
+def test_stopped_scheduler_skips_even_boundary_reads(storage):
+    queries = Mock()
+    event.listen(storage, "before_cursor_execute", queries)
+    assert not any(prune_task_history(storage, HistoryPolicy(), should_continue=lambda: False).values())
+    queries.assert_not_called()
+
+
+def test_scheduler_protects_persisted_and_live_parent_children_and_skips_empty_claim(storage, monkeypatch):
+    with Session(storage) as session:
+        add_run(session, "parent", status="running")
+        for name in ("persisted-child", "live-child", "expired"):
+            add_run(session, name)
+        session.flush()
+        session.get(db.TaskRunModel, "parent").meta_json = json.dumps({"child_task_ids": ["persisted-child"]})
+        session.commit()
+    tasks._task_store.create("parent", platform="chatgpt", source="chatgpt_web_pool", total=0,
+                             meta={"child_task_ids": ["live-child"]})
+    monkeypatch.setattr(web_pool_events, "status", lambda: {"active_task_id": ""})
+    prune = Mock(wraps=prune_task_history)
+    monkeypatch.setattr("services.task_history.prune_task_history", prune)
+    worker = scheduler.Scheduler()
+    worker._running = True
+    worker.prune_history()
+    assert "" not in prune.call_args.kwargs["protected_ids"]
+    assert values(storage, db.TaskRunModel.id) == ["live-child", "parent", "persisted-child"]
+    worker.stop()
+    assert not prune.call_args.kwargs["should_continue"]()
+
+
+def test_missing_active_start_time_protects_all_unlinked_logs(storage):
+    with storage.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE task_runs RENAME TO task_runs_old")
+        connection.exec_driver_sql("CREATE TABLE task_runs (id TEXT PRIMARY KEY, status TEXT, created_at DATETIME)")
+        connection.exec_driver_sql("INSERT INTO task_runs VALUES ('unknown','pending',NULL), ('recent','running',CURRENT_TIMESTAMP)")
+    with Session(storage) as session:
+        add_log(session, "keep", age=90)
+        add_log(session, "keep-too", age=5)
+        session.commit()
+    policy = HistoryPolicy(days=0, max_runs=0, max_logs=1)
+    assert not any(prune_task_history(storage, policy).values())
+    assert len(values(storage, db.TaskLog.id)) == 2
