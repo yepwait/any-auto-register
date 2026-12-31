@@ -145,9 +145,10 @@ class BackfillTaskEndpointTests(unittest.TestCase):
             attempts=[BackfillAttempt(STRATEGY_SESSION, True, "拿到 refresh_token")],
         )
 
+        probe = {"auth": {"state": "access_token_valid", "http_status": 200}}
         with mock.patch(
             "services.chatgpt_rt_backfill.backfill_account_data", return_value=result
-        ) as engine_call:
+        ) as engine_call, mock.patch("platforms.chatgpt.status_probe.probe_local_chatgpt_status", return_value=probe) as measure:
             response = self.client.post(
                 "/tasks/backfill-rt", json={"all_filtered": True, "delay_seconds": 0}
             )
@@ -155,6 +156,8 @@ class BackfillTaskEndpointTests(unittest.TestCase):
             snapshot = self.client.get(f"/tasks/{task_id}").json()
 
         engine_call.assert_called_once()
+        measure.assert_called_once()
+        self.assertEqual(measure.call_args.args[0].refresh_token, "rt-new")
         self.assertEqual(engine_call.call_args.kwargs["email"], "no-rt-1@example.com")
         self.assertEqual(snapshot["status"], "done")
         self.assertEqual(snapshot["success"], 1)
@@ -167,6 +170,7 @@ class BackfillTaskEndpointTests(unittest.TestCase):
         self.assertEqual(extra["refresh_token"], "rt-new")
         self.assertEqual(account.token, "at-new")
         self.assertTrue(extra["chatgpt_rt_backfill"]["ok"])
+        self.assertEqual(extra["chatgpt_local"], probe)
 
     def test_runner_hands_its_stop_switch_to_the_engine(self):
         """等验证码那几分钟归邮箱管，拿不到 control 就停不下来。"""

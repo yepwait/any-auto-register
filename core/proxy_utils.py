@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+
+_URL_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)[^\s/?#\"]+@")
+
+
+def redact_url_credentials(message: object) -> str:
+    """Remove userinfo from URLs embedded in log lines and exception parameters."""
+    text = str(message)
+    if "@" not in text or "://" not in text:
+        return text
+    return _URL_USERINFO.sub(r"\1***:***@", text)
 
 
 @dataclass(frozen=True)

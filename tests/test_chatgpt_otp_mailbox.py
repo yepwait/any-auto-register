@@ -306,6 +306,40 @@ class ResolveProviderTests(unittest.TestCase):
         self.assertEqual(provider._account.account_id, "jwt")
         self.assertEqual(reason, "")
 
+    def test_global_microsoft_only_describes_microsoft_addresses_or_metadata(self):
+        config = {"mail_provider": "microsoft"}
+        with mock.patch("core.base_mailbox.create_mailbox") as factory:
+            for address in ("name@gmail.com", "direct@icloud.com", "user@outlook.com.example.org"):
+                provider, reason = resolve_otp_mail_provider(address, config=config)
+                self.assertIsNone(provider)
+                self.assertIn("没有匹配", reason)
+                self.assertNotIn("微软", reason)
+            for address, extra in (("name@HOTMAIL.COM", {}), ("name@live.com", {}),
+                                   ("name@custom.org", {"mail_provider": "outlook"}),
+                                   ("name@custom.org", {"outlook_account_type": "microsoft_oauth"})):
+                provider, reason = resolve_otp_mail_provider(address, config=config, account_extra=extra)
+                self.assertIsNone(provider)
+                self.assertIn("微软邮箱缺少", reason)
+            factory.assert_not_called()
+
+    def test_icloud_primary_address_is_not_an_alias(self):
+        from sqlmodel import Session
+        from core.db import ICloudAccountModel
+
+        with Session(self.engine) as session:
+            primary = ICloudAccountModel(email="primary-only@icloud.com")
+            session.add(primary)
+            session.commit()
+            try:
+                with mock.patch.object(ICloudAliasMailProvider, "prime") as prime:
+                    provider, reason = resolve_otp_mail_provider(primary.email, config={"mail_provider": "outlook"})
+                self.assertIsNone(provider)
+                self.assertIn("没有匹配", reason)
+                prime.assert_not_called()
+            finally:
+                session.delete(primary)
+                session.commit()
+
     def test_domain_mismatch_reports_reason_instead_of_guessing(self):
         with mock.patch("core.base_mailbox.create_mailbox") as factory:
             provider, reason = resolve_otp_mail_provider(

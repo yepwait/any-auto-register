@@ -19,6 +19,7 @@ STATE_KEY = "chatgpt_web_pool_trigger_state"
 SECRET_KEY = "chatgpt_web_pool_trigger_secret"
 MIN_CHECK_INTERVAL = 5.0
 BUSY_RETRY_SECONDS = 5.0
+NON_RETRYABLE_COOLDOWN = 300
 MAX_RETRY_RUNS = 3
 MAX_RECENT_EVENTS = 128
 EVENT_TTL_SECONDS = 600
@@ -193,9 +194,24 @@ def recover(task_id: str) -> None:
         _save(state)
 
 
+def pause_after_registration_error(settings, reason: str) -> None:
+    """Apply a manual or scheduled run's failure to the matching webhook queue."""
+    with lock:
+        state = _load()
+        fingerprint = settings_fingerprint(settings)
+        if state["active_task_id"] or state["fingerprint"] not in ("", fingerprint):
+            return
+        now = time.time()
+        state.update(fingerprint=fingerprint, pending=False, status="paused", failure_runs=0,
+                     refill_latched=False, last_finished_at=now, reason=reason[:240],
+                     next_attempt_at=max(state["next_attempt_at"], now + NON_RETRYABLE_COOLDOWN))
+        _save(state)
+
+
 def complete(task_id: str, *, reached: bool, stopped: bool = False,
              retry: bool = False, failed: bool = False, reason: str = "",
-             budget_exhausted: bool = False, refill_latched: bool = False, blocked: bool = False) -> None:
+             budget_exhausted: bool = False, refill_latched: bool = False, blocked: bool = False,
+             non_retryable: bool = False) -> None:
     with lock:
         state = _load()
         if state["active_task_id"] != task_id:
@@ -205,11 +221,10 @@ def complete(task_id: str, *, reached: bool, stopped: bool = False,
         if stopped:
             state.update(pending=False, status="paused", refill_latched=False,
                          next_attempt_at=now + 30)
-        elif blocked:
-            # Unknown quota is not a failed registration. Do not immediately
-            # self-retry a decision that needs new remote data or user policy.
+        elif blocked or non_retryable:
+            cooldown = NON_RETRYABLE_COOLDOWN if non_retryable else 30
             state.update(pending=False, status="paused", failure_runs=0,
-                         refill_latched=False, next_attempt_at=now + 30)
+                         refill_latched=False, next_attempt_at=now + cooldown)
         elif reached:
             state.update(failure_runs=0, refill_latched=False,
                          status="pending" if state["pending"] else "idle")

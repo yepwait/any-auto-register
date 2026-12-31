@@ -172,7 +172,6 @@ def resolve_applemail_pool_path(
     pool_dir: str | None = None,
 ) -> Path:
     base_dir = _normalize_pool_dir(pool_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
 
     raw_file = str(pool_file or "").strip()
     if raw_file:

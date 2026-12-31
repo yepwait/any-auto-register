@@ -20,7 +20,8 @@ from sqlmodel import Session, select
 
 from core.config_store import config_store
 from core.db import AccountModel, engine
-from core.task_runtime import SkipCurrentAttemptRequested, StopTaskRequested
+from core.proxy_utils import redact_url_credentials
+from core.task_runtime import NonRetryableRegisterError, SkipCurrentAttemptRequested, StopTaskRequested
 from services.account_locks import get_account_lock
 from services.chatgpt_account_purpose import is_web_pool_account, web_access_token, credential_fingerprint
 
@@ -558,6 +559,7 @@ class PoolRunResult:
     budget_exhausted: bool = False
     retryable_failure: bool = False
     error_count: int = 0
+    non_retryable: bool = False
 
     def add_error(self, message: str) -> None:
         # An unlimited run must not retain an unlimited in-memory error array.
@@ -579,11 +581,18 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
     failures = 0
     attempted: set[int] = set()
     pause = threading.Event()
+    saved_metrics = None
+    saved_at = 0.0
 
     def measure():
+        nonlocal saved_metrics, saved_at
         control.checkpoint(consume_skip=False)
         result.snapshot = client.snapshot()
-        remember_snapshot(settings, result.snapshot)
+        metrics = {key: value for key, value in result.snapshot.items() if key != "checked_at"}
+        now = time.monotonic()
+        if metrics != saved_metrics or now - saved_at >= 60:
+            remember_snapshot(settings, result.snapshot)
+            saved_metrics, saved_at = metrics, now
         progress(result)
         quota = result.snapshot['remaining_quota']
         quota_label = '未知' if quota is None else str(quota)
@@ -696,6 +705,12 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
             log("[SKIP] 跳过本次操作；已注册账号仍保留本地")
         except QuotaUnavailable:
             raise
+        except NonRetryableRegisterError as exc:
+            result.non_retryable = True
+            result.reason = f"不可重试，已中止本轮补号：{redact_url_credentials(exc)}"
+            result.add_error(result.reason)
+            log(f"[FAIL] {result.reason}")
+            break
         except PoolError as exc:
             result.add_error(str(exc))
             result.reason = "远端查询/上传未确认，停止本轮以免重复注册"

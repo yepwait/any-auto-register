@@ -208,7 +208,7 @@ def _fail_payment_task(task_id: str, error: str) -> None:
             tasks._dirty_task_ids.add(task_id)
         logger.exception("Could not persist payment task failure: %s", task_id)
     else:
-        tasks._task_store.cleanup()
+        tasks.cleanup_finished_tasks()
 
 
 def _run_payment_task(

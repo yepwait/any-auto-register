@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Any, Callable
 from .proxy_utils import build_requests_proxy_config
+from .task_runtime import NonRetryableRegisterError
 
 
 @dataclass
@@ -21,6 +22,9 @@ class MailboxAccount:
 
 
 class BaseMailbox(ABC):
+    def preflight(self) -> None:
+        """仅检查本地配置与库存，禁止领取地址或发起网络请求。"""
+
     def _log(self, message: str) -> None:
         log_fn = getattr(self, "_log_fn", None)
         if callable(log_fn):
@@ -578,6 +582,14 @@ class AppleMailMailbox(BaseMailbox):
                 account.extra["refresh_token"] = new_refresh_token
         return self._unwrap_message_payload(data)
 
+    def preflight(self) -> None:
+        from .applemail_pool import load_applemail_pool_records
+
+        try:
+            load_applemail_pool_records(pool_file=self.pool_file, pool_dir=self.pool_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise NonRetryableRegisterError("小苹果邮箱池为空或文件不可用，请检查导入配置和文件格式") from exc
+
     def get_email(self) -> MailboxAccount:
         from .applemail_pool import take_next_applemail_record
 
@@ -673,12 +685,15 @@ class LaoudoMailbox(BaseMailbox):
         self.api = "https://laoudo.com/api/email"
         self._ua = "Mozilla/5.0"
 
-    def get_email(self) -> MailboxAccount:
+    def preflight(self) -> None:
         if not self._email:
-            raise RuntimeError(
+            raise NonRetryableRegisterError(
                 "Laoudo 邮箱未配置或已失效，请检查 laoudo_auth、laoudo_email、laoudo_account_id 配置，"
                 "或切换到 tempmail_lol（无需配置）"
             )
+
+    def get_email(self) -> MailboxAccount:
+        self.preflight()
         return MailboxAccount(email=self._email, account_id=self._account_id)
 
     def get_current_ids(self, account: MailboxAccount) -> set:
@@ -951,9 +966,9 @@ class SkyMailMailbox(BaseMailbox):
             "authorization": self.auth_token,
         }
 
-    def _ensure_config(self) -> None:
+    def preflight(self) -> None:
         if not self.api or not self.auth_token or not self.domain:
-            raise RuntimeError(
+            raise NonRetryableRegisterError(
                 "SkyMail 未配置完整：请设置 skymail_api_base、skymail_token、skymail_domain"
             )
 
@@ -968,7 +983,7 @@ class SkyMailMailbox(BaseMailbox):
     def get_email(self) -> MailboxAccount:
         import requests
 
-        self._ensure_config()
+        self.preflight()
         email = f"{self._gen_prefix()}@{self.domain}"
         payload = {"list": [{"email": email}]}
         r = requests.post(
@@ -1177,7 +1192,7 @@ class CloudMailMailbox(BaseMailbox):
 
     def _ensure_config(self) -> None:
         if not self.api or not self.admin_password:
-            raise RuntimeError(
+            raise NonRetryableRegisterError(
                 "CloudMail 未配置完整：请设置 cloudmail_api_base 与 cloudmail_admin_password"
             )
 
@@ -1276,6 +1291,11 @@ class CloudMailMailbox(BaseMailbox):
         first = random.choice(string.ascii_lowercase)
         rest = "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
         return first + rest
+
+    def preflight(self) -> None:
+        self._ensure_config()
+        if not self._domain_candidates():
+            raise NonRetryableRegisterError("CloudMail 未配置可用域名")
 
     def _build_email(self) -> str:
         domains = self._domain_candidates()
@@ -1692,9 +1712,9 @@ class MaliAPIMailbox(BaseMailbox):
                 return payload.get("data")
         return payload
 
-    def _ensure_api_key(self) -> None:
+    def preflight(self) -> None:
         if not self.api_key:
-            raise RuntimeError("MaliAPI 未配置：请在全局设置中填写 maliapi_api_key")
+            raise NonRetryableRegisterError("MaliAPI 未配置：请在全局设置中填写 maliapi_api_key")
 
     def _list_messages(self, account: MailboxAccount) -> list[dict]:
         data = self._request("GET", "/messages", params={"address": account.email})
@@ -1711,7 +1731,7 @@ class MaliAPIMailbox(BaseMailbox):
         return data if isinstance(data, dict) else {}
 
     def get_email(self) -> MailboxAccount:
-        self._ensure_api_key()
+        self.preflight()
         body = {}
         if self.domain:
             body["domain"] = self.domain
@@ -1744,7 +1764,7 @@ class MaliAPIMailbox(BaseMailbox):
         )
 
     def get_current_ids(self, account: MailboxAccount) -> set:
-        self._ensure_api_key()
+        self.preflight()
         try:
             return {
                 str(message.get("id"))
@@ -1765,7 +1785,7 @@ class MaliAPIMailbox(BaseMailbox):
     ) -> str:
         import re
 
-        self._ensure_api_key()
+        self.preflight()
         seen = {str(mid) for mid in (before_ids or set())}
 
         def poll_once() -> Optional[str]:
@@ -2066,9 +2086,9 @@ class OpenTrashMailMailbox(BaseMailbox):
             timeout=timeout,
         )
 
-    def _require_api(self) -> None:
+    def preflight(self) -> None:
         if not self.api:
-            raise RuntimeError(
+            raise NonRetryableRegisterError(
                 "OpenTrashMail 未配置 API URL，请检查 opentrashmail_api_url"
             )
 
@@ -2098,7 +2118,7 @@ class OpenTrashMailMailbox(BaseMailbox):
         return ""
 
     def _list_messages(self, email: str) -> list[dict[str, Any]]:
-        self._require_api()
+        self.preflight()
         response = self._request(
             "GET",
             f"/json/{self._build_email_path(email)}",
@@ -2139,7 +2159,7 @@ class OpenTrashMailMailbox(BaseMailbox):
         return messages
 
     def _get_message_detail(self, email: str, message_id: str) -> dict[str, Any]:
-        self._require_api()
+        self.preflight()
         response = self._request(
             "GET",
             f"/json/{self._build_email_path(email)}/{message_id}",
@@ -2178,7 +2198,7 @@ class OpenTrashMailMailbox(BaseMailbox):
                 },
             )
 
-        self._require_api()
+        self.preflight()
         response = self._request("GET", "/api/random", timeout=15)
         if response.status_code >= 400:
             raise RuntimeError(
@@ -2326,9 +2346,9 @@ class CFWorkerMailbox(BaseMailbox):
             h["x-custom-auth"] = self.custom_auth
         return h
 
-    def _ensure_api_configured(self) -> None:
+    def preflight(self) -> None:
         if not self.api:
-            raise RuntimeError("CF Worker API URL 未配置")
+            raise NonRetryableRegisterError("CF Worker API URL 未配置")
 
     def _read_json(self, response, action: str):
         try:
@@ -2498,7 +2518,7 @@ class CFWorkerMailbox(BaseMailbox):
         return f"{'.'.join(sub_parts)}.{domain}"
 
     def get_email(self) -> MailboxAccount:
-        self._ensure_api_configured()
+        self.preflight()
         name = self._generate_local_part()
         payload = {"enablePrefix": True, "name": name}
         selected_domain = self._compose_domain(self._pick_domain())
@@ -2525,7 +2545,7 @@ class CFWorkerMailbox(BaseMailbox):
         )
 
     def _get_mails(self, email: str) -> list:
-        self._ensure_api_configured()
+        self.preflight()
         data = self._request_json(
             "GET",
             "/admin/mails",
@@ -2796,7 +2816,7 @@ class LuckMailMailbox(BaseMailbox):
         proxy: str = None,
     ):
         if not base_url or not api_key:
-            raise RuntimeError(
+            raise NonRetryableRegisterError(
                 "LuckMail 未配置：请在全局设置中填写 luckmail_base_url 和 luckmail_api_key"
             )
         from .luckmail import LuckMailClient
@@ -2892,10 +2912,12 @@ class LuckMailMailbox(BaseMailbox):
                 return code
         return None
 
-    def get_email(self) -> MailboxAccount:
+    def preflight(self) -> None:
         if not self._project_code:
-            raise RuntimeError("LuckMail 未设置 project_code，无法创建邮箱")
+            raise NonRetryableRegisterError("LuckMail 未设置 project_code，无法创建邮箱")
 
+    def get_email(self) -> MailboxAccount:
+        self.preflight()
         if self._use_purchase_mode():
             self._log(
                 f"[LuckMail] 分支: ChatGPT + LuckMail -> 购买邮箱接口 "
@@ -3711,10 +3733,52 @@ class OutlookMailbox(BaseMailbox):
             return True
         return bool(str(extra.get("mailapi_url") or "").strip())
 
-    def _pop_account(self) -> dict:
+    def _next_available(self, session, *, id_only: bool = False):
         from sqlalchemy import func, or_
-        from sqlmodel import Session, select
-        from core.db import engine, AccountModel, OutlookAccountModel, _utcnow
+        from sqlmodel import select
+        from core.db import AccountModel, OutlookAccountModel
+
+        available = (
+            OutlookAccountModel.enabled.is_(True),
+            or_(OutlookAccountModel.status.in_(("available", "")), OutlookAccountModel.status.is_(None)),
+            func.trim(OutlookAccountModel.email) != "",
+        )
+        unregistered = func.lower(OutlookAccountModel.email).notin_(select(func.lower(AccountModel.email)))
+        wanted = self._pool_account_type
+        query = select(OutlookAccountModel.id if id_only else OutlookAccountModel).where(*available, unregistered)
+        if wanted:
+            matches = self._account_type_matches(OutlookAccountModel.account_type, wanted)
+            query = query.where(matches)
+        account = session.exec(query.order_by(OutlookAccountModel.id).limit(1)).first()
+        if account is not None:
+            return account
+
+        if wanted:
+            other_count = session.exec(
+                select(func.count(OutlookAccountModel.id)).where(*available, unregistered, ~matches)
+            ).one()
+            if other_count:
+                label = self._describe_pool_account_type(wanted)
+                raise NonRetryableRegisterError(
+                    f"邮箱导入类型不匹配：选中 {label}（account_type={wanted}），"
+                    f"仅有 {other_count} 个其他类型的可用邮箱，不会拿来顶替。请切换导入类型或补充对应邮箱"
+                )
+        if session.exec(select(OutlookAccountModel.id).where(*available).limit(1)).first() is not None:
+            raise NonRetryableRegisterError("微软邮箱池剩余地址都已经注册过了，请导入新的邮箱")
+        raise NonRetryableRegisterError(
+            "微软邮箱账号池为空或已耗尽，没有可用邮箱（已用、失效、停用或占用中的邮箱不可领取），请导入新的邮箱"
+        )
+
+    def preflight(self) -> None:
+        from sqlmodel import Session
+        from core.db import engine
+
+        with Session(engine) as session:
+            self._next_available(session, id_only=True)
+
+    def _pop_account(self) -> dict:
+        from sqlmodel import Session
+        from core.db import engine, _utcnow
 
         wanted_type = self._pool_account_type
         if wanted_type:
@@ -3729,66 +3793,7 @@ class OutlookMailbox(BaseMailbox):
 
         with OutlookMailbox._pop_lock:
             with Session(engine) as session:
-                # 导入记录永久保留，取号只筛 available 并标记 in_use；同时按
-                # accounts 表兜一道，注册过的地址不再拿来创建新账号。
-                registered = select(func.lower(AccountModel.email))
-                query = (
-                    select(OutlookAccountModel)
-                    .where(OutlookAccountModel.enabled == True)
-                    .where(
-                        or_(
-                            OutlookAccountModel.status == "available",
-                            OutlookAccountModel.status == None,
-                            OutlookAccountModel.status == "",
-                        )
-                    )
-                    .where(func.lower(OutlookAccountModel.email).notin_(registered))
-                    .order_by(OutlookAccountModel.id)
-                )
-                if wanted_type:
-                    query = query.where(
-                        self._account_type_matches(
-                            OutlookAccountModel.account_type, wanted_type
-                        )
-                    )
-                account = session.exec(query).first()
-                if not account:
-                    available_left = select(func.count(OutlookAccountModel.id)).where(
-                        OutlookAccountModel.enabled == True,
-                        or_(
-                            OutlookAccountModel.status == "available",
-                            OutlookAccountModel.status == None,
-                            OutlookAccountModel.status == "",
-                        ),
-                    )
-                    total_left = session.exec(available_left).one()
-                    if wanted_type:
-                        same_type_left = session.exec(
-                            available_left.where(
-                                self._account_type_matches(
-                                    OutlookAccountModel.account_type, wanted_type
-                                )
-                            )
-                        ).one()
-                        label = self._describe_pool_account_type(wanted_type)
-                        if same_type_left:
-                            raise RuntimeError(
-                                f"微软邮箱账号池里剩下的 {same_type_left} 个 {label} 地址"
-                                "都已经注册过了，请导入新的邮箱"
-                            )
-                        raise RuntimeError(
-                            f"邮箱导入类型选的是 {label}，但微软邮箱账号池里没有"
-                            f" account_type={wanted_type} 的账号"
-                            f"（池里还剩 {total_left} 个其它类型的账号，不会拿来顶替），"
-                            "请按该类型导入邮箱，或到设置页改回对应的导入类型"
-                        )
-                    if total_left:
-                        raise RuntimeError(
-                            f"微软邮箱账号池里剩下的 {total_left} 个地址都已经注册过了，"
-                            "请导入新的邮箱"
-                        )
-                    raise RuntimeError("微软邮箱账号池为空，请先在设置页批量导入")
-
+                account = self._next_available(session)
                 payload = {
                     "id": account.id,
                     "email": account.email,
@@ -3820,7 +3825,7 @@ class OutlookMailbox(BaseMailbox):
             if account_type == "mailapi_url"
             else ("oauth" if client_id and refresh_token else "password")
         )
-        self._log(f"[微软邮箱] 取出账号: {email}（已从本地池移除）")
+        self._log(f"[微软邮箱] 取出账号: {email}（已标记为使用中）")
         self._log(
             "[微软邮箱] 账号认证信息: "
             f"has_password={bool(password)} "
@@ -4475,6 +4480,10 @@ class FreemailMailbox(BaseMailbox):
         self._session = None
         self._email = None
         self._domains = None
+
+    def preflight(self) -> None:
+        if not self.api:
+            raise NonRetryableRegisterError("Freemail 未配置 API URL")
 
     def _get_session(self):
         import requests

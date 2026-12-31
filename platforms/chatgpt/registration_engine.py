@@ -459,14 +459,15 @@ class ChatGPTRegistrationEngine:
         has_credentials = bool(result.access_token or result.session_token or result.refresh_token)
         web_missing_at = self.web_only and not str(result.access_token or "").strip()
         if phone_required or web_missing_at or not has_credentials:
-            if web_missing_at and not phone_required:
-                exc = RuntimeError("Web-only 注册未取得 access_token，不能上传到 Web 池")
+            retryable = bool(getattr(exc, "retryable", True))
+            if web_missing_at and has_credentials and not phone_required and retryable:
+                exc = RuntimeError(f"Web-only 注册未取得 access_token，不能上传到 Web 池：{exc}")
             return RegistrationResult(
                 success=False,
                 email=getattr(result, "bound_email", "") or result.email or self.email,
                 password=result.password or self.password,
                 error_message=str(exc),
-                retryable=False if web_missing_at else bool(getattr(exc, "retryable", True)),
+                retryable=retryable and not (web_missing_at and (has_credentials or phone_required)),
             )
 
         needs_refresh_token = self.mode == REGISTRATION_MODE_REFRESH_TOKEN

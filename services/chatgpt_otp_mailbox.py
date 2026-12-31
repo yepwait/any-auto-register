@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # 按地址收信时的轮询间隔，和邮箱池实现里的节奏保持一致
 POLL_INTERVAL_SECONDS = 5.0
 ICLOUD_FETCH_LIMIT = 20
+MICROSOFT_MAIL_DOMAINS = {"outlook.com", "outlook.cn", "hotmail.com", "live.com", "live.cn", "msn.com"}
 
 
 class ICloudAliasMailProvider(MailProvider):
@@ -336,6 +337,15 @@ def _build_configured_provider(
         return None, "没有配置邮箱服务"
     # 备注：微软邮箱必须经过专用构建器校验凭据，禁止通用分支生成空凭据 provider。
     if provider_key.lower() in {"microsoft", "outlook"}:
+        domain = address.rpartition("@")[2].strip().lower()
+        microsoft_pool = (
+            str(account_extra.get("mail_provider") or "").strip().lower() in {"microsoft", "outlook"}
+            or str(account_extra.get("provider") or "").strip().lower() in {"microsoft", "outlook"}
+            or account_extra.get("outlook_account_type") == "microsoft_oauth"
+            or account_extra.get("account_type") == "microsoft_oauth"
+        )
+        if domain not in MICROSOFT_MAIL_DOMAINS and not microsoft_pool:
+            return None, "没有匹配该地址的收件通道，请检查邮箱来源和收件配置"
         return None, "微软邮箱缺少可用的密码或 OAuth 凭据"
 
     domains = _configured_domains(provider_key, account_extra, config)

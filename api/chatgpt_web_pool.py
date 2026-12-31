@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from api import tasks
 from core.config_store import config_store
-from core.task_runtime import StopTaskRequested
+from core.task_runtime import NonRetryableRegisterError, StopTaskRequested
 from services import chatgpt_web_pool as service
 from services import web_pool_events as events
 
@@ -121,12 +121,16 @@ def _register_one(parent_id: str, settings: service.WebPoolSettings, control) ->
     # Full child history lives in task_runs by parent_task_id; retain only a
     # bounded convenience tail in an unlimited parent's live metadata.
     tasks._task_store.update_meta(parent_id, {"child_task_ids": [*(parent_meta.get("child_task_ids") or []), child_id][-100:]})
-    tasks._persist_task_snapshot(parent_id)
     tasks._log(parent_id, f"[Web 注册子任务] {child_id}")
     tasks._run_register(child_id, request, task_control=control)
-    control.checkpoint()
     snapshot = tasks._get_task_snapshot(child_id)
-    ids = (snapshot.get("meta") or {}).get("account_ids") or []
+    meta = snapshot.get("meta") or {}
+    if meta.get("non_retryable"):
+        raise NonRetryableRegisterError(meta.get("fatal_reason") or "子任务报告不可重试的注册错误")
+    control.checkpoint()
+    if snapshot["status"] == "failed":
+        raise service.PoolError("注册子任务异常中断，请检查子任务详情")
+    ids = meta.get("account_ids") or []
     if snapshot.get("success", 0) <= 0 or not ids:
         return None
     fields = tasks._load_account_fields(ids[-1])
@@ -154,7 +158,8 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
         limit = "不限" if settings.max_attempts_per_run == 0 else str(settings.max_attempts_per_run)
         tasks._task_store.set_progress(task_id, f"{value.attempts}/{limit}")
         tasks._task_store.update_meta(task_id, {"registrations": value.registrations, "snapshot": value.snapshot})
-        tasks._persist_task_snapshot(task_id)
+        with tasks._log_io_lock:
+            tasks._dirty_task_ids.add(task_id)
 
     def should_continue():
         current = service.WebPoolSettings.from_store()
@@ -174,7 +179,10 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
             progress=progress, should_continue=should_continue,
             refill_active=bool((tasks._task_store.snapshot(task_id, include_logs=False).get("meta") or {}).get("refill_latched")),
         )
-        if result.errors and (not result.snapshot or not service.target_reached(settings, result.snapshot)):
+        if result.non_retryable:
+            status = "failed"
+            outcome = "non_retryable"
+        elif result.errors and (not result.snapshot or not service.target_reached(settings, result.snapshot)):
             status = "failed"
             outcome = "failed"
     except service.QuotaUnavailable as exc:
@@ -203,6 +211,7 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
                                                "registrations": result.registrations,
                                                "refill_started": result.refill_started,
                                                "budget_exhausted": result.budget_exhausted,
+                                               "non_retryable": result.non_retryable,
                                                "outcome": outcome})
         tasks._task_store.finish(task_id, status=status, success=result.success, registered=result.attempts,
                                  skipped=result.skipped, errors=result.errors, error_count=result.error_count)
@@ -223,12 +232,14 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
                 except service.PoolError:
                     failed = True
             events.complete(task_id, reached=no_need, stopped=status == "stopped" or not should_continue(),
-                            blocked=outcome == "quota_unknown",
+                            blocked=outcome == "quota_unknown", non_retryable=result.non_retryable,
                             retry=not no_need and result.refill_started and not failed,
                             failed=failed, budget_exhausted=result.budget_exhausted,
                             refill_latched=result.refill_started and not no_need, reason=result.reason)
             events.wake()
-        tasks._task_store.cleanup()
+        elif result.non_retryable and settings.enabled and should_continue():
+            events.pause_after_registration_error(settings, result.reason)
+        tasks.cleanup_finished_tasks()
 
 
 def enqueue(*, trigger="schedule", background_tasks: BackgroundTasks | None = None,
@@ -296,6 +307,10 @@ def dispatch_pending_trigger(*, background_tasks: BackgroundTasks | None = None)
                 if (snapshot.get("meta") or {}).get("outcome") == "quota_unknown":
                     events.complete(active_id, reached=False, blocked=True,
                                     reason="远端额度未知，等待数据更新；本任务未继续注册")
+                    return {"triggered": False, "queued": False}
+                if (snapshot.get("meta") or {}).get("non_retryable"):
+                    events.complete(active_id, reached=False, non_retryable=True,
+                                    reason=snapshot["meta"].get("reason") or "上次注册发生不可重试的错误")
                     return {"triggered": False, "queued": False}
                 if snapshot["status"] == "failed":
                     events.complete(active_id, reached=False, failed=True, reason="上次任务未完成确认，等待冷却复核",

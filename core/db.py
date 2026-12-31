@@ -1,8 +1,14 @@
 """数据库模型 - SQLite via SQLModel"""
 from datetime import datetime, timezone
+import logging
 import os
 import secrets
-from typing import Optional
+import sqlite3
+import time
+from typing import Callable, Optional, TypeVar
+from sqlalchemy import event
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Field, SQLModel, create_engine, Session, select
 import json
 
@@ -15,8 +21,60 @@ def new_alias_share_token() -> str:
     """128 位随机串，够长到不能枚举，又短到能塞进一行链接里。"""
     return secrets.token_urlsafe(16)
 
+
+def create_db_engine(database_url: str) -> Engine:
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite":
+        return create_engine(url, hide_parameters=True)
+
+    database = create_engine(url, connect_args={"timeout": 30}, hide_parameters=True)
+    read_only = url.query.get("mode") == "ro" or url.query.get("immutable") == "1"
+
+    @event.listens_for(database, "connect")
+    def configure_sqlite(connection, connection_record):
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout=30000")
+            if read_only:
+                return
+            filename = cursor.execute("PRAGMA database_list").fetchone()[2]
+            if filename and cursor.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                try:
+                    mode = cursor.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_READONLY:
+                        return
+                    raise
+                if mode != "wal":
+                    raise RuntimeError(f"SQLite 无法开启 WAL，当前日志模式为 {mode}")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+    return database
+
+
+_Result = TypeVar("_Result")
+
+
+def retry_sqlite_locked(operation: Callable[..., _Result], *args, **kwargs) -> _Result:
+    """仅重试可独立回滚的短事务，调用方每次重新打开 Session。"""
+    for delay in (0.05, 0.15):
+        try:
+            return operation(*args, **kwargs)
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            cause = getattr(exc, "orig", exc)
+            code = getattr(cause, "sqlite_errorcode", 0) & 255
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and not str(cause).lower().startswith(
+                ("database is locked", "database table is locked", "database schema is locked", "database is busy")
+            ):
+                raise
+            time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///account_manager.db")
-engine = create_engine(DATABASE_URL)
+engine = create_db_engine(DATABASE_URL)
 
 
 class AccountModel(SQLModel, table=True):
@@ -266,15 +324,19 @@ def _migrate_task_log_storage() -> None:
         for name in ("log_count", "error_count", "logs_version"):
             if name not in columns:
                 connection.exec_driver_sql(f"ALTER TABLE task_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
-        # Populate only counters, leaving all legacy JSON unchanged for rollback.
-        # JSON1 is available on supported SQLite; tolerate older builds gracefully.
         try:
-            connection.exec_driver_sql("UPDATE task_runs SET log_count=json_array_length(logs_json) WHERE logs_version=0 AND log_count=0 AND json_valid(logs_json)")
-            connection.exec_driver_sql("UPDATE task_runs SET error_count=json_array_length(errors_json) WHERE error_count=0 AND json_valid(errors_json)")
-        except Exception:
-            pass
+            if "log_count" not in columns:
+                connection.exec_driver_sql("UPDATE task_runs SET log_count=json_array_length(logs_json) WHERE logs_version=0 AND json_valid(logs_json)")
+            if "error_count" not in columns:
+                connection.exec_driver_sql("UPDATE task_runs SET error_count=json_array_length(errors_json) WHERE json_valid(errors_json)")
+        except OperationalError as exc:
+            if "no such function: json_" not in str(exc.orig):
+                raise
+            logging.getLogger(__name__).warning("SQLite 缺少 JSON 函数，已跳过旧任务计数回填")
         connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_task_runs_source_created ON task_runs(source, created_at)")
         connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_task_runs_status_created ON task_runs(status, created_at)")
+        connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_task_runs_retention ON task_runs(updated_at, id, status)")
+        connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_task_logs_retention ON task_logs(created_at, id, status)")
 
 
 def init_db():
