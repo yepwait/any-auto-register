@@ -272,6 +272,8 @@ class Sub2ApiUploadTests(unittest.TestCase):
             body["credentials"]["plan_type"],
             "self_serve_business_prolite",
         )
+        # 更新已有账号不覆盖 Sub2API 后台手动分组。
+        self.assertNotIn("group_ids", body)
 
     def test_active_proxy_ids_come_from_sub2api_proxy_list(self):
         with mock.patch(
@@ -332,7 +334,8 @@ class Sub2ApiUploadTests(unittest.TestCase):
         put_mock.assert_called_once()
         body = put_mock.call_args.kwargs["json"]
         self.assertEqual(body["credentials"]["plan_type"], "team")
-        self.assertEqual(body["group_ids"], [2])
+        # 更新已有账号不覆盖 Sub2API 后台手动分组。
+        self.assertNotIn("group_ids", body)
 
     def test_missing_account_is_created(self):
         with (
@@ -363,6 +366,7 @@ class Sub2ApiUploadTests(unittest.TestCase):
         self.assertEqual(message, "上传成功")
         put_mock.assert_not_called()
         post_mock.assert_called_once()
+        self.assertEqual(post_mock.call_args.kwargs["json"]["group_ids"], [2])
 
     def test_existing_error_account_is_reset_after_credential_update(self):
         with (
