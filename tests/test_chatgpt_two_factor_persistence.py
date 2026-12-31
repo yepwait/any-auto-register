@@ -42,11 +42,22 @@ class _FakeFlow:
         return self.result
 
 
-def _run_engine(*, raise_after_hook=None, bind_result=None):
+def _run_engine(
+    *,
+    raise_after_hook=None,
+    bind_result=None,
+    slow_bind_result=None,
+    web_only=False,
+):
     engine_under_test = ChatGPTRegistrationEngine(
-        mailbox=mock.Mock(), email="demo@example.com", bind_2fa=True, log_fn=lambda _m: None
+        mailbox=mock.Mock(),
+        email="demo@example.com",
+        bind_2fa=True,
+        extra_config={"chatgpt_web_only": "1"} if web_only else None,
+        log_fn=lambda _m: None,
     )
     bind_result = bind_result or TwoFactorBindResult(ok=True, secret=SECRET)
+    slow_bind_result = slow_bind_result or TwoFactorBindResult(error_message="重登未果")
 
     def _flow_factory(*args, **kwargs):
         return _FakeFlow(*args, raise_after_hook=raise_after_hook, **kwargs)
@@ -63,7 +74,7 @@ def _run_engine(*, raise_after_hook=None, bind_result=None):
         "platforms.chatgpt.registration_engine.bind_totp_inline", return_value=bind_result
     ), mock.patch(
         "platforms.chatgpt.registration_engine.bind_totp_via_login",
-        return_value=TwoFactorBindResult(error_message="重登未果"),
+        return_value=slow_bind_result,
     ) as slow_path:
         return engine_under_test.run(), slow_path
 
@@ -122,6 +133,24 @@ class RegisterPathPersistenceTests(unittest.TestCase):
         adapter = build_chatgpt_registration_mode_adapter({"chatgpt_bind_2fa": True})
         account = adapter.build_account(result, fallback_password="fallback")
         self.assertNotIn("totp_secret", account.extra)
+
+    def test_web_only_slow_path_secret_reaches_the_account_extra(self):
+        slow_secret = "JBSWY3DPEHPK3PXP"
+        result, slow_path = _run_engine(
+            web_only=True,
+            bind_result=TwoFactorBindResult(error_message="inline enroll 403"),
+            slow_bind_result=TwoFactorBindResult(ok=True, secret=slow_secret),
+        )
+
+        slow_path.assert_called_once()
+        self.assertEqual(result.metadata["totp_secret"], slow_secret)
+        adapter = build_chatgpt_registration_mode_adapter(
+            {"chatgpt_web_only": "1", "chatgpt_bind_2fa": True}
+        )
+        account = adapter.build_account(
+            result, fallback_password="fallback"
+        )
+        self.assertEqual(account.extra["totp_secret"], slow_secret)
 
 
 class BindActionPersistenceTests(unittest.TestCase):

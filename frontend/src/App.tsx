@@ -2,22 +2,28 @@ import { BrowserRouter, Routes, Route, useLocation, useNavigate } from 'react-ro
 import { lazy, Suspense, useState, useEffect } from 'react'
 import { App as AntdApp, ConfigProvider, Layout, Menu, Button, Spin } from 'antd'
 import {
+  CloudOutlined,
   DashboardOutlined,
+  MailOutlined,
+  PlusOutlined,
   UserOutlined,
   GlobalOutlined,
   HistoryOutlined,
   SettingOutlined,
   SunOutlined,
   MoonOutlined,
+  BgColorsOutlined,
   LogoutOutlined,
   PlayCircleOutlined,
   CreditCardOutlined,
   SafetyCertificateOutlined,
+  TeamOutlined,
 } from '@ant-design/icons'
 import zhCN from 'antd/es/locale/zh_CN'
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
 const Accounts = lazy(() => import('@/pages/Accounts'))
 const ICloudPage = lazy(() => import('@/pages/ICloud'))
+const MailPoolPage = lazy(() => import('@/pages/MailPoolPage'))
 const RegisterTaskPage = lazy(() => import('@/pages/RegisterTaskPage'))
 const Proxies = lazy(() => import('@/pages/Proxies'))
 const Settings = lazy(() => import('@/pages/Settings'))
@@ -26,12 +32,35 @@ const RunningTasks = lazy(() => import('@/pages/RunningTasks'))
 const Payments = lazy(() => import('@/pages/Payments'))
 const Inspection = lazy(() => import('@/pages/Inspection'))
 const SmsStock = lazy(() => import('@/pages/SmsStock'))
+const TeamAccounts = lazy(() => import('@/pages/TeamAccounts'))
 const Login = lazy(() => import('@/pages/Login'))
-import { applyThemeVars, darkTheme, lightTheme } from './theme'
+import { applyThemeVars, getTheme, type SkinMode } from './theme'
 import { apiFetch, clearToken, getToken } from '@/lib/utils'
 
 const { Sider, Content } = Layout
 const ChatgptWebPool = lazy(() => import('@/pages/ChatgptWebPool'))
+
+
+const PAGE_TITLES: Record<string, string> = {
+  '/': '运营总览',
+  '/register': '新建注册任务',
+  '/mail-pool': '邮箱池',
+  '/icloud': 'iCloud 邮箱',
+  '/running-tasks': '任务运行',
+  '/payments': '支付中心',
+  '/inspection': 'Codex／RT 巡检',
+  '/chatgpt-web-pool': 'Web 账号池',
+  '/team-accounts': 'Team 账号',
+  '/sms-stock': '接码补库',
+  '/history': '任务历史',
+  '/proxies': '代理管理',
+}
+
+function pageTitleFor(path: string) {
+  if (path.startsWith('/accounts')) return 'ChatGPT 账号'
+  if (path.startsWith('/settings')) return '全局配置'
+  return PAGE_TITLES[path] || '控制台'
+}
 
 function ProtectedLayout() {
   const navigate = useNavigate()
@@ -49,7 +78,7 @@ function ProtectedLayout() {
         }
       })
       .catch(() => setReady(true))
-  }, [])
+  }, [navigate])
 
   if (!ready) {
     return (
@@ -66,6 +95,9 @@ function AppContent() {
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() =>
     (localStorage.getItem('theme') as 'dark' | 'light') || 'dark'
   )
+  const [skinMode, setSkinMode] = useState<SkinMode>(() =>
+    (localStorage.getItem('ui-skin') as SkinMode) || 'designed'
+  )
   const [collapsed, setCollapsed] = useState(false)
   const [platforms, setPlatforms] = useState<{ key: string; label: string }[]>([])
   const [hasPassword, setHasPassword] = useState(false)
@@ -73,9 +105,10 @@ function AppContent() {
   const navigate = useNavigate()
 
   useEffect(() => {
-    applyThemeVars(themeMode)
+    applyThemeVars(themeMode, skinMode)
     localStorage.setItem('theme', themeMode)
-  }, [themeMode])
+    localStorage.setItem('ui-skin', skinMode)
+  }, [themeMode, skinMode])
 
   useEffect(() => {
     fetch('/api/auth/status').then(r => r.json()).then(s => setHasPassword(s.has_password)).catch(() => {})
@@ -83,18 +116,30 @@ function AppContent() {
 
   useEffect(() => {
     apiFetch('/platforms')
-      .then(d => setPlatforms((d || []).map((p: any) => ({ key: p.name, label: p.display_name }))))
+      .then((data: unknown) => {
+        const next = Array.isArray(data) ? data.flatMap(item => {
+          if (!item || typeof item !== 'object') return []
+          const record = item as Record<string, unknown>
+          const key = typeof record.name === 'string' ? record.name : ''
+          const label = typeof record.display_name === 'string' ? record.display_name : key
+          return key ? [{ key, label }] : []
+        }) : []
+        setPlatforms(next)
+      })
       .catch(() => {})
   }, [])
 
   const isLight = themeMode === 'light'
-  const currentTheme = isLight ? lightTheme : darkTheme
+  const isDesigned = skinMode === 'designed'
+  const currentTheme = getTheme(themeMode, skinMode)
 
   const getSelectedKey = () => {
     const path = location.pathname
     if (path === '/') return ['/']
     if (path.startsWith('/accounts')) return [path]
+    if (path === '/mail-pool') return ['/mail-pool']
     if (path === '/icloud') return ['/icloud']
+    if (path === '/register') return ['/register']
     if (path === '/history') return ['/history']
     if (path === '/proxies') return ['/proxies']
     if (path === '/settings') return ['/settings']
@@ -102,6 +147,7 @@ function AppContent() {
     if (path === '/payments') return ['/payments']
     if (path.startsWith('/inspection')) return ['/inspection']
     if (path.startsWith('/chatgpt-web-pool')) return ['/chatgpt-web-pool']
+    if (path.startsWith('/team-accounts')) return ['/team-accounts']
     if (path.startsWith('/sms-stock')) return ['/sms-stock']
     return ['/']
   }
@@ -111,6 +157,11 @@ function AppContent() {
       key: '/',
       icon: <DashboardOutlined />,
       label: '仪表盘',
+    },
+    {
+      key: '/register',
+      icon: <PlusOutlined />,
+      label: '新建任务',
     },
     {
       key: '/running-tasks',
@@ -128,6 +179,11 @@ function AppContent() {
       label: 'Web 账号池',
     },
     {
+      key: '/team-accounts',
+      icon: <TeamOutlined />,
+      label: 'Team 账号',
+    },
+    {
       key: '/sms-stock',
       icon: <SafetyCertificateOutlined />,
       label: '接码自动补库',
@@ -141,11 +197,20 @@ function AppContent() {
       key: '/accounts',
       icon: <UserOutlined />,
       label: '平台管理',
-      children: platforms.map(p => ({
-        // iCloud 有主号 + 隐私邮箱的专属控制台，不走通用账号列表。
-        key: p.key === 'icloud' ? '/icloud' : `/accounts/${p.key}`,
+      children: platforms.filter(p => p.key !== 'icloud').map(p => ({
+        key: `/accounts/${p.key}`,
         label: p.label,
       })),
+    },
+    {
+      key: '/mail-pool',
+      icon: <MailOutlined aria-hidden="true" />,
+      label: '邮箱池',
+    },
+    {
+      key: '/icloud',
+      icon: <CloudOutlined />,
+      label: 'iCloud 邮箱',
     },
     {
       key: '/history',
@@ -169,6 +234,7 @@ function AppContent() {
       <AntdApp>
       <Layout className="admin-app-layout">
         <Sider
+          className="admin-sidebar"
           collapsible
           breakpoint="lg"
           collapsedWidth={64}
@@ -181,23 +247,18 @@ function AppContent() {
             position: 'sticky',
             top: 0,
             height: '100dvh',
-            overflow: 'auto',
+            overflow: 'hidden',
           }}
-          width={220}
+          width={200}
         >
-          <div
-            style={{
-              height: 64,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              borderBottom: '1px solid var(--border)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--text)', fontWeight: 600, letterSpacing: -.2 }}>
-              <DashboardOutlined style={{ fontSize: 20, color: 'var(--accent-hover)' }} />
-              {!collapsed ? <span>账号管理</span> : null}
-            </div>
+          <div className="admin-brand">
+            <div className="admin-brand-mark"><DashboardOutlined /></div>
+            {!collapsed ? (
+              <div className="admin-brand-copy">
+                <strong>Any Register.</strong>
+                <small>账号自动化控制台</small>
+              </div>
+            ) : null}
           </div>
           <Menu
             mode="inline"
@@ -208,15 +269,15 @@ function AppContent() {
             style={{
               borderRight: 0,
               background: 'transparent',
+              flex: '1 1 auto',
+              minHeight: 0,
+              overflowY: 'auto',
             }}
           />
           <div
             style={{
-              position: 'absolute',
-              bottom: 56,
-              left: 0,
-              right: 0,
-              padding: '0 16px',
+              padding: '8px 16px',
+              flexShrink: 0,
               display: 'flex',
               flexDirection: 'column',
               gap: 8,
@@ -224,16 +285,31 @@ function AppContent() {
           >
             <Button
               block
-              icon={isLight ? <SunOutlined /> : <MoonOutlined />}
-              onClick={() => setThemeMode(isLight ? 'dark' : 'light')}
+              icon={<BgColorsOutlined />}
+              title={isDesigned ? '切换回原版皮肤' : '切换到设计版皮肤'}
+              onClick={() => setSkinMode(isDesigned ? 'original' : 'designed')}
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: collapsed ? 'center' : 'space-between',
               }}
             >
-              {!collapsed && (isLight ? '亮色模式' : '暗色模式')}
+              {!collapsed && (isDesigned ? '使用原版' : '切换设计版')}
             </Button>
+            {!isDesigned ? (
+              <Button
+                block
+                icon={isLight ? <SunOutlined /> : <MoonOutlined />}
+                onClick={() => setThemeMode(isLight ? 'dark' : 'light')}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: collapsed ? 'center' : 'space-between',
+                }}
+              >
+                {!collapsed && (isLight ? '亮色模式' : '暗色模式')}
+              </Button>
+            ) : null}
             {hasPassword && (
               <Button
                 block
@@ -254,16 +330,31 @@ function AppContent() {
         <Content
           className="admin-shell-content"
           style={{
-            overflow: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
             background: 'var(--bg-layout)',
           }}
         >
+          <header className="admin-topbar">
+            <div className="admin-topbar-title">{pageTitleFor(location.pathname)}</div>
+            <div className="admin-topbar-meta">
+              <span className="admin-environment">本地控制台</span>
+              <span className="admin-topbar-user">
+                <UserOutlined />
+                {hasPassword ? '管理员' : '本地用户'}
+                <span className="admin-user-avatar">{hasPassword ? '管' : '本'}</span>
+              </span>
+            </div>
+          </header>
+          <div className="admin-shell-scroll">
           <Suspense fallback={<div style={{ padding: 80, textAlign: 'center' }}><Spin size="large" /></div>}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/accounts" element={<Accounts />} />
             <Route path="/accounts/:platform" element={<Accounts />} />
             <Route path="/register" element={<RegisterTaskPage />} />
+            <Route path="/mail-pool" element={<MailPoolPage />} />
             <Route path="/icloud" element={<ICloudPage />} />
             <Route path="/running-tasks" element={<RunningTasks />} />
             <Route path="/payments" element={<Payments />} />
@@ -273,12 +364,14 @@ function AppContent() {
                 <ChatgptWebPool />
               </Suspense>
             } />
+            <Route path="/team-accounts" element={<TeamAccounts />} />
             <Route path="/sms-stock" element={<SmsStock />} />
             <Route path="/history" element={<TaskHistory />} />
             <Route path="/proxies" element={<Proxies />} />
             <Route path="/settings" element={<Settings />} />
           </Routes>
           </Suspense>
+          </div>
         </Content>
       </Layout>
       </AntdApp>

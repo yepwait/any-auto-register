@@ -11,7 +11,9 @@ from typing import Any, Optional
 
 from curl_cffi import requests as cffi_requests
 from services.chatgpt_account_state import (
+    WORKSPACE_ERRORS,
     is_account_deactivated_message,
+    is_workspace_deactivated_message,
     looks_like_banned_response,
 )
 
@@ -130,6 +132,15 @@ def _parse_header_error_json(headers: Any) -> dict[str, Any]:
     return _parse_loose_json(decoded)
 
 
+def _error_field(payload: dict[str, Any], field: str) -> str:
+    for section in (payload.get("error"), payload.get("detail"), payload):
+        if isinstance(section, dict) and isinstance(section.get(field), str):
+            value = section[field].strip()
+            if value:
+                return value
+    return ""
+
+
 def _extract_error_code(headers: Any, body_json: dict[str, Any], header_error_json: dict[str, Any]) -> str:
     for key in ("X-Openai-Ide-Error-Code", "x-openai-ide-error-code"):
         value = headers.get(key) if headers else None
@@ -138,27 +149,12 @@ def _extract_error_code(headers: Any, body_json: dict[str, Any], header_error_js
         if str(value or "").strip():
             return str(value).strip()
 
-    candidates = [
-        ((body_json.get("error") or {}).get("code") if isinstance(body_json.get("error"), dict) else ""),
-        ((header_error_json.get("error") or {}).get("code") if isinstance(header_error_json.get("error"), dict) else ""),
-    ]
-    for candidate in candidates:
-        if str(candidate or "").strip():
-            return str(candidate).strip()
-    return ""
+    return _error_field(body_json, "code") or _error_field(header_error_json, "code")
 
 
 def _extract_error_message(body_json: dict[str, Any], header_error_json: dict[str, Any], body_text: str, status_code: int) -> str:
-    candidates = [
-        ((body_json.get("error") or {}).get("message") if isinstance(body_json.get("error"), dict) else ""),
-        ((header_error_json.get("error") or {}).get("message") if isinstance(header_error_json.get("error"), dict) else ""),
-        body_json.get("message", ""),
-        body_text.strip(),
-    ]
-    for candidate in candidates:
-        if str(candidate or "").strip():
-            return str(candidate).strip()[:500]
-    return f"HTTP {status_code}"
+    message = _error_field(body_json, "message") or _error_field(header_error_json, "message")
+    return (message or body_text.strip() or f"HTTP {status_code}")[:500]
 
 
 @dataclass
@@ -195,12 +191,20 @@ def _perform_get(url: str, headers: dict[str, str], proxy: Optional[str]) -> Pro
 
 
 def _normalize_plan_type(plan_type: str, workspace_plan_type: str) -> str:
-    raw = f"{plan_type} {workspace_plan_type}".strip().lower()
+    plans = (
+        str(plan_type or "").strip().lower(),
+        str(workspace_plan_type or "").strip().lower(),
+    )
+    raw = " ".join(plans).strip()
     if not raw:
         return "unknown"
     if "enterprise" in raw:
         return "enterprise"
-    if "team" in raw:
+    if (
+        "team" in raw
+        or "business" in raw
+        or "chatgptbusinessplan" in raw
+    ):
         return "team"
     if "plus" in raw:
         return "plus"
@@ -208,7 +212,7 @@ def _normalize_plan_type(plan_type: str, workspace_plan_type: str) -> str:
         return "pro"
     if "free" in raw:
         return "free"
-    return plan_type.strip().lower() or workspace_plan_type.strip().lower() or "unknown"
+    return plans[0] or plans[1]
 
 
 def _probe_backend_me(access_token: str, proxy: Optional[str]) -> ProbeHTTPResult:
@@ -281,6 +285,76 @@ def _pick_account_entry(accounts: Any) -> dict[str, Any]:
     return {}
 
 
+def _iter_account_entries(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    accounts = payload.get("accounts")
+    if not isinstance(accounts, dict):
+        return []
+
+    ordered_keys: list[str] = []
+    ordering = payload.get("account_ordering")
+    if isinstance(ordering, list):
+        for item in ordering:
+            key = ""
+            if isinstance(item, str):
+                key = item.strip()
+            elif isinstance(item, dict):
+                key = str(item.get("account_id") or item.get("id") or "").strip()
+            if key and key in accounts and key not in ordered_keys:
+                ordered_keys.append(key)
+    for key in ["default", *accounts.keys()]:
+        key = str(key)
+        if key in accounts and key not in ordered_keys:
+            ordered_keys.append(key)
+
+    result: list[tuple[str, dict[str, Any]]] = []
+    for key in ordered_keys:
+        entry = accounts.get(key)
+        if isinstance(entry, dict):
+            result.append((key, entry))
+    return result
+
+
+def _subscription_entry_detail(key: str, entry: dict[str, Any]) -> dict[str, Any]:
+    account_info = entry.get("account") if isinstance(entry.get("account"), dict) else {}
+    entitlement = entry.get("entitlement") if isinstance(entry.get("entitlement"), dict) else {}
+    plan_raw = str(
+        account_info.get("plan_type")
+        or entitlement.get("subscription_plan")
+        or account_info.get("plan_display_name")
+        or ""
+    ).strip()
+    plan_display = str(account_info.get("plan_display_name") or plan_raw).strip()
+    account_id = str(account_info.get("account_id") or key or "").strip()
+    structure = str(account_info.get("structure") or "").strip().lower()
+    return {
+        "key": key,
+        "account_id": account_id,
+        "organization_id": str(account_info.get("organization_id") or "").strip(),
+        "name": str(account_info.get("name") or "").strip(),
+        "role": str(account_info.get("account_user_role") or "").strip(),
+        "structure": structure,
+        "plan_raw": plan_raw,
+        "plan_display": plan_display,
+        "plan": _normalize_plan_type(plan_raw, plan_display),
+        "active": entitlement.get("has_active_subscription", bool(entitlement.get("subscription_plan"))) is True,
+        "subscription_plan": str(entitlement.get("subscription_plan") or "").strip(),
+        "subscription_active_until": str(
+            entitlement.get("expires_at") or entitlement.get("renews_at") or ""
+        ).strip(),
+    }
+
+
+def _pick_active_workspace_subscription(payload: dict[str, Any], preferred_id: str = "") -> dict[str, Any]:
+    first = {}
+    for key, entry in _iter_account_entries(payload):
+        detail = _subscription_entry_detail(key, entry)
+        if detail["plan"] in {"team", "enterprise"} and detail["active"]:
+            if preferred_id in {key, detail["account_id"]}:
+                return detail
+            first = first or detail
+    return first
+
+
 def classify_plus_trial(result: ProbeHTTPResult) -> dict[str, Any]:
     """把 accounts/check 的响应翻译成试用资格结论。
 
@@ -297,6 +371,8 @@ def classify_plus_trial(result: ProbeHTTPResult) -> dict[str, Any]:
     }
 
     if result.status_code in (401, 403):
+        if is_workspace_deactivated_message(result.error_code, result.message):
+            return verdict
         if looks_like_banned_response(result.body_text) or is_account_deactivated_message(
             result.error_code, result.message
         ):
@@ -306,6 +382,22 @@ def classify_plus_trial(result: ProbeHTTPResult) -> dict[str, Any]:
         return verdict
 
     if result.status_code != 200:
+        return verdict
+
+    workspace = _pick_active_workspace_subscription(result.body_json)
+    if workspace:
+        verdict.update(
+            {
+                "status": "team_active",
+                "plan": workspace["plan"],
+                "workspace_plan_type": workspace["plan_display"],
+                "workspace_account_id": workspace["account_id"],
+                "workspace_name": workspace["name"],
+                "workspace_role": workspace.get("role") or "",
+                "subscription_active_until": workspace["subscription_active_until"],
+                "message": "",
+            }
+        )
         return verdict
 
     entry = _pick_account_entry(result.body_json.get("accounts"))
@@ -443,6 +535,10 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
             "checked_at": checked_at,
             "source": "backend_me",
             "workspace_plan_type": "",
+            "workspace_account_id": "",
+            "workspace_status": "unknown",
+            "workspace_error_code": "",
+            "workspace_name": "",
             "subscription_active_until": "",
             "chatgpt_account_id": account_id,
         },
@@ -484,7 +580,7 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
         and (refresh_token or session_token)
         and not is_account_deactivated_message(me_result.error_code, me_result.message)
     ):
-        from platforms.chatgpt.token_refresh import TokenRefreshManager
+        from platforms.chatgpt.token_refresh import TokenRefreshManager, safe_refresh_error_code
 
         manager = TokenRefreshManager(proxy_url=proxy)
         client_id = str(extra.get("client_id") or getattr(account, "client_id", "") or "").strip()
@@ -495,22 +591,27 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
         if refresh_token:
             strategies.append(("oauth", lambda: manager.refresh_by_oauth_token(refresh_token, client_id=client_id or None)))
         for strategy, refresh in strategies:
+            entry = {"strategy": strategy, "ok": False, "http_status": 0, "error_code": ""}
+            attempts.append(entry)
             try:
                 refreshed = refresh()
-                entry = {"strategy": strategy, "ok": bool(refreshed.success and refreshed.access_token)}
-                attempts.append(entry)
+                entry.update(
+                    ok=bool(refreshed.success and refreshed.access_token),
+                    http_status=int(getattr(refreshed, "http_status", 0) or 0),
+                    error_code=safe_refresh_error_code(getattr(refreshed, "error_code", "")),
+                )
                 if not entry["ok"]:
-                    entry["error"] = "refresh_rejected"
                     continue
                 access_token = refreshed.access_token
                 refresh_token = refreshed.refresh_token or refresh_token
                 _sync_refreshed_credentials(account, access_token, refresh_token)
                 me_result = _probe_backend_me(access_token, proxy=proxy)
-                entry["http_status"] = me_result.status_code
                 if me_result.status_code != 401:
                     break
-            except Exception as exc:
-                attempts.append({"strategy": strategy, "ok": False, "error": type(exc).__name__})
+            except Exception:
+                if entry["ok"]:
+                    me_result = ProbeHTTPResult(0, {}, "", {}, "", "刷新后认证探测失败")
+                    break
         result["auth"]["refresh_attempts"] = attempts
     # 刷新可能带来新的 AT/ID token，账号 ID 必须按最新凭证重新解析，
     # 否则“原账号没有 ID、刷新后新 AT 带 ID”会被误判成缺少 Chatgpt-Account-Id。
@@ -532,15 +633,22 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
         body = me_result.body_json
         plan_type = str(body.get("plan_type") or "").strip()
         workspace_plan_type = ""
+        workspace_account_id = ""
+        workspace_name = ""
         orgs = ((body.get("orgs") or {}).get("data") if isinstance(body.get("orgs"), dict) else []) or []
         if isinstance(orgs, list):
             for org in orgs:
                 if not isinstance(org, dict):
                     continue
                 settings = org.get("settings") or {}
-                if isinstance(settings, dict) and str(settings.get("workspace_plan_type") or "").strip():
-                    workspace_plan_type = str(settings.get("workspace_plan_type") or "").strip()
+                if not isinstance(settings, dict):
+                    continue
+                org_plan = str(settings.get("workspace_plan_type") or "").strip()
+                if _normalize_plan_type("", org_plan) in {"team", "enterprise"}:
+                    workspace_plan_type = org_plan
                     break
+                if org_plan and not workspace_plan_type:
+                    workspace_plan_type = org_plan
 
         result["auth"]["state"] = "access_token_valid"
         result["subscription"].update(
@@ -555,6 +663,57 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
             }
         )
 
+        # accounts/check 同时列出个人 Free 与 Team 工作区。默认项通常是个人空间，
+        # 不能拿它覆盖用户实际已加入的 Team。这里优先锁定活跃 Team 工作区，
+        # 后续 Codex 探测也使用该工作区 ID。
+        try:
+            accounts_check = _probe_accounts_check(
+                access_token,
+                account_id="",
+                device_id=_extract_oai_device_id(account),
+                proxy=proxy,
+            )
+        except Exception:
+            accounts_check = None
+        subscription = result["subscription"]
+        if accounts_check is not None and accounts_check.error_code in WORKSPACE_ERRORS:
+            subscription.update(workspace_status="inactive", workspace_error_code=accounts_check.error_code)
+        elif (
+            accounts_check is not None
+            and accounts_check.status_code == 200
+            and isinstance(accounts_check.body_json.get("accounts"), dict)
+        ):
+            team = extra.get("chatgpt_team")
+            check = extra.get("plus_check")
+            preferred_id = team.get("workspace_id") if isinstance(team, dict) else ""
+            if not preferred_id and isinstance(check, dict):
+                preferred_id = check.get("workspace_id") or check.get("workspace_account_id") or check.get("inactive_workspace_id")
+            workspace = _pick_active_workspace_subscription(accounts_check.body_json, str(preferred_id or ""))
+            if workspace:
+                subscription["workspace_status"] = "active"
+                workspace_account_id = str(workspace.get("account_id") or "").strip()
+                workspace_name = str(workspace.get("name") or "").strip()
+                workspace_plan_type = str(workspace.get("plan_display") or workspace["plan"]).strip()
+                result["subscription"].update(
+                    {
+                        "plan": workspace["plan"],
+                        "source": "accounts_check",
+                        "workspace_plan_type": workspace_plan_type,
+                        "workspace_account_id": workspace_account_id,
+                        "workspace_name": workspace_name,
+                        "role": str(workspace.get("role") or "").strip(),
+                        "subscription_active_until": str(
+                            workspace.get("subscription_active_until") or ""
+                        ).strip(),
+                    }
+                )
+                if workspace_account_id:
+                    account_id = workspace_account_id
+                    result["subscription"]["chatgpt_account_id"] = workspace_account_id
+                    result["codex"]["chatgpt_account_id"] = workspace_account_id
+            else:
+                subscription.update(workspace_status="not_found", workspace_error_code="team_workspace_not_found")
+
         if not account_id:
             result["codex"].update(
                 {
@@ -564,7 +723,11 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
             )
             return result
 
-        codex_result = _probe_codex_usage(access_token, account_id=account_id, proxy=proxy)
+        try:
+            codex_result = _probe_codex_usage(access_token, account_id=account_id, proxy=proxy)
+        except (cffi_requests.errors.RequestsError, TimeoutError, ConnectionError):
+            result["codex"].update(state="probe_failed", message="Codex 网络请求失败")
+            return result
         result["codex"].update(
             {
                 "http_status": codex_result.status_code,
@@ -574,6 +737,30 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
         )
         if codex_result.status_code == 200:
             result["codex"]["state"] = "usable"
+            codex_body = codex_result.body_json if isinstance(codex_result.body_json, dict) else {}
+            codex_plan_raw = str(codex_body.get("plan_type") or "").strip()
+            codex_plan = _normalize_plan_type(codex_plan_raw, "")
+            codex_account_id = str(codex_body.get("account_id") or "").strip()
+            if codex_plan_raw and codex_plan != "unknown" and subscription["workspace_status"] != "active":
+                result["subscription"].update(
+                    {
+                        "plan": codex_plan,
+                        "source": "wham_usage",
+                        "workspace_plan_type": codex_plan_raw,
+                    }
+                )
+            if codex_account_id and not workspace_account_id:
+                result["subscription"]["chatgpt_account_id"] = codex_account_id
+                if subscription["workspace_status"] == "unknown":
+                    result["subscription"]["workspace_account_id"] = codex_account_id
+                result["codex"]["chatgpt_account_id"] = codex_account_id
+        elif codex_result.status_code in (402, 403) and codex_result.error_code == "deactivated_workspace":
+            result["codex"]["state"] = "workspace_deactivated"
+            subscription.update(
+                workspace_status="inactive",
+                workspace_error_code="deactivated_workspace",
+                workspace_account_id=workspace_account_id or account_id,
+            )
         elif is_account_deactivated_message(codex_result.error_code, codex_result.message):
             result["codex"]["state"] = "account_deactivated"
         elif codex_result.status_code == 401:
@@ -587,6 +774,13 @@ def probe_local_chatgpt_status(account: Any, proxy: Optional[str] = None) -> dic
             result["codex"]["state"] = "quota_exhausted"
         else:
             result["codex"]["state"] = "probe_failed"
+        return result
+
+    if me_result.error_code in WORKSPACE_ERRORS:
+        result["subscription"].update(
+            workspace_status="inactive", workspace_error_code=me_result.error_code, workspace_account_id=account_id,
+        )
+        result["auth"]["state"] = "probe_failed"
         return result
 
     if is_account_deactivated_message(me_result.error_code, me_result.message):

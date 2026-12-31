@@ -62,9 +62,11 @@ class Fixtures:
         if self.mode == 'failure' and method == 'GET' and path == '/chatgpt-web-pool/status':
             return route.fulfill(status=503, content_type='application/json', body=json.dumps({'detail':'模拟状态读取失败'}))
         web_snapshot = snapshot()
-        if self.mode in {'unknown','unlimited'}:
+        if self.mode in {'unknown','unlimited','unknown-covered'}:
             web_snapshot.update(remaining_quota=None,quota_known=False,unknown_quota_accounts=2,
                 unlimited_accounts=1 if self.mode=='unlimited' else 0)
+            if self.mode != 'unknown-covered':
+                web_snapshot['known_remaining_quota']=1900
         realtime=dict(secret_configured=True,pending=False,active_task_id='',status='idle',reason='额度已达标',
             last_received_at=NOW-60,last_started_at=NOW-50,last_finished_at=NOW-40,next_attempt_at=0,
             received=68,coalesced=52,failure_runs=0,refill_latched=False)
@@ -72,6 +74,9 @@ class Fixtures:
         if path=='/auth/status': result={'has_password':False}
         elif path=='/platforms': result=[{'name':'chatgpt','display_name':'ChatGPT'},{'name':'cursor','display_name':'Cursor'}]
         elif path=='/accounts/stats': result={'total':486,'by_platform':{'chatgpt':438,'cursor':48},'by_status':{'registered':421,'subscribed':42,'trial':16,'expired':4,'invalid':2,'banned':1}}
+        elif path=='/mail-imports/snapshot': result={'type':'microsoft','source':'','label':'离线邮箱池','count':307,
+            'stats':{'total':307,'used':130,'available':170,'in_use':3,'failed':2,'disabled':2,'other':0},
+            'usage_note':'离线测试数据，统计全量池记录。','error':'','items':[],'truncated':True,'filename':'','path':'','pool_dir':''}
         elif path=='/chatgpt-web-pool/config':
             if method=='PUT':
                 self.web.update(payload['config']); self.web.pop('admin_token',None)
@@ -192,6 +197,11 @@ def main():
         expect(button('立即补号')).to_be_disabled()
         expect(page.get_by_text('当前额度无法确定，自动注册已暂停判断',exact=True)).to_be_visible()
         page.screenshot(path=str(output/'web-pool-unknown.png'),full_page=True)
+        fixtures.mode='unknown-covered'; page.reload(wait_until='networkidle')
+        expect(button('立即补号')).to_be_enabled()
+        expect(page.get_by_text('当前额度无法确定，自动注册已暂停判断',exact=True)).to_have_count(0)
+        passed('Known quota floor clears numeric block once it reaches the start threshold')
+        fixtures.mode='unknown'
         fixtures.web['target_mode']='available_accounts'; page.reload(wait_until='networkidle')
         expect(button('立即补号')).to_be_enabled()
         passed('Unknown quota blocks numeric mode without blocking known available-account mode')

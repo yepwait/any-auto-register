@@ -1,4 +1,4 @@
-"""批量任务的选号入口：补 RT、绑 2FA 这些活儿共用同一套筛选规则。
+"""批量任务的选号入口：补 RT、绑 2FA、登录这些活儿共用同一套筛选规则。
 
 页面上的批量按钮只有两种范围：勾了行就按 id 走，没勾就把当前筛选条件原样带过来。
 两种范围之外，每个任务还会再按自己的条件筛一道（缺 RT、没绑 2FA），那部分由调用方
@@ -12,7 +12,14 @@ from typing import Callable, Iterable, Optional
 from sqlmodel import Session, select
 
 from core.db import AccountModel
-from services.chatgpt_account_state import filter_accounts_by_plus_status, filter_accounts_by_sms_verified
+from services.chatgpt_account_state import (
+    filter_accounts_by_cleanup_status,
+    filter_accounts_by_plus_status,
+    filter_accounts_by_quality_status,
+    filter_accounts_by_sms_verified,
+    filter_accounts_by_two_factor_status,
+    split_filter_values,
+)
 
 MAX_BATCH_ACCOUNTS = 1000
 
@@ -42,6 +49,9 @@ def select_chatgpt_accounts(
     status: str = "",
     plus_status: str = "",
     sms_verified: str = "",
+    two_factor_status: str = "",
+    quality_status: str = "",
+    cleanup_status: str = "",
     keep: Optional[Callable[[AccountModel], bool]] = None,
     max_accounts: int = MAX_BATCH_ACCOUNTS,
 ) -> tuple[list[AccountModel], list[int]]:
@@ -60,8 +70,9 @@ def select_chatgpt_accounts(
         missing_ids = [account_id for account_id in ids if account_id not in row_map]
     elif all_filtered:
         query = select(AccountModel).where(AccountModel.platform == "chatgpt")
-        if status:
-            query = query.where(AccountModel.status == status)
+        statuses = split_filter_values(status)
+        if statuses:
+            query = query.where(AccountModel.status.in_(statuses))
         if email:
             query = query.where(AccountModel.email.contains(email))
         accounts = list(session.exec(query).all())
@@ -69,6 +80,12 @@ def select_chatgpt_accounts(
             accounts = filter_accounts_by_plus_status(accounts, plus_status)
         if sms_verified:
             accounts = filter_accounts_by_sms_verified(accounts, sms_verified)
+        if two_factor_status:
+            accounts = filter_accounts_by_two_factor_status(accounts, two_factor_status)
+        if quality_status:
+            accounts = filter_accounts_by_quality_status(accounts, quality_status)
+        if cleanup_status:
+            accounts = filter_accounts_by_cleanup_status(accounts, cleanup_status)
     else:
         raise ValueError("请提供 account_ids，或指定 all_filtered=true")
 

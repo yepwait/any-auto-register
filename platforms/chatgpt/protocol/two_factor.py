@@ -4,6 +4,10 @@
 ``bind_totp_inline`` 和 ``bind_totp_via_login`` 只是两种「怎么弄到 access_token」
 的办法，弄到之后动作完全一样。
 
+``replace_existing=True`` 是显式换绑：跳过「已绑就不做」的预检，使用旧 TOTP
+完成必要登录后 enroll 一个新因子。只有 activate 明确返回成功并复核通过，调用方
+才可以替换数据库里的旧密钥。
+
     快路径 ``bind_totp_inline``
         复用刚跑完注册的那条 flow 和它的 access_token 直接 enroll。注册链几十秒前
         才做完 OTP 验证 + create_account，服务端眼里这就是"最近认证过"，
@@ -29,7 +33,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from platforms.chatgpt.protocol.auth_flow import AuthFlow
+from platforms.chatgpt.protocol.auth_flow import AuthFlow, LoginStateInvalidError
 from platforms.chatgpt.protocol.config import Config
 from platforms.chatgpt.protocol.mail_provider import MailProvider
 from platforms.chatgpt.protocol.response_summary import describe_error
@@ -58,6 +62,13 @@ class TwoFactorBindResult:
     factor_id: str = ""
     already_bound: bool = False
     error_message: str = ""
+    access_token: str = ""
+    refresh_token: str = ""
+    session_token: str = ""
+    id_token: str = ""
+    cookie_header: str = ""
+    device_id: str = ""
+    workspace_account_id: str = ""
 
     def summary(self) -> str:
         if self.already_bound:
@@ -67,23 +78,87 @@ class TwoFactorBindResult:
         return self.error_message or "2FA 绑定失败"
 
 
-def enroll_totp(flow: AuthFlow, access_token: str) -> TwoFactorBindResult:
+def _with_flow_credentials(result: TwoFactorBindResult, auth: Any) -> TwoFactorBindResult:
+    """Carry credentials refreshed or created by the login flow back to the caller."""
+
+    for attr in (
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "id_token",
+        "cookie_header",
+        "device_id",
+    ):
+        raw = getattr(auth, attr, "")
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if value:
+            setattr(result, attr, value)
+    return result
+
+
+def _resolve_team_workspace_id(
+    flow: AuthFlow,
+    access_token: str,
+    fallback: str,
+) -> str:
+    """Read the active Team workspace with the freshly established login session."""
+
+    fallback = str(fallback or "").strip()
+    try:
+        from services.chatgpt_team import (
+            ACCOUNTS_CHECK_URL,
+            team_workspace_from_accounts_check,
+        )
+
+        response = flow.session.get(
+            ACCOUNTS_CHECK_URL,
+            headers=_mfa_headers(flow, ACCOUNTS_CHECK_URL, access_token),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            return fallback
+        payload = response.json() or {}
+        if not isinstance(payload, dict):
+            return fallback
+        workspace = team_workspace_from_accounts_check(payload)
+        return str(workspace.get("workspace_id") or "").strip() or fallback
+    except Exception:
+        return fallback
+
+
+def enroll_totp(
+    flow: AuthFlow,
+    access_token: str,
+    *,
+    replace_existing: bool = False,
+    account_id: str = "",
+) -> TwoFactorBindResult:
     """查已绑 → enroll → activate → 复核。
 
     整条链只用 ``flow.session`` 和 Bearer token，不碰 authorize 状态机，所以
     快慢两条路都能直接调。
+
+    ``replace_existing`` 绕开预检并启用更严格的激活响应校验。调用方必须先确认
+    账号已有旧 TOTP，且只能在新因子成功激活后覆盖旧密钥。
     """
     token = (access_token or "").strip()
     if not token:
         return TwoFactorBindResult(error_message="没有 access_token，无法调用 mfa 接口")
 
-    already, probe_error = _probe_existing_totp(flow, token)
-    if already:
-        return TwoFactorBindResult(ok=False, already_bound=True)
-    if probe_error:
-        logger.info("[2fa] 已绑检查未给出结论（%s），继续尝试 enroll", probe_error)
+    if not replace_existing:
+        already, probe_error = _probe_existing_totp(
+            flow,
+            token,
+            account_id=account_id,
+        )
+        if already:
+            return TwoFactorBindResult(ok=False, already_bound=True)
+        if probe_error:
+            return TwoFactorBindResult(error_message=f"无法确认现有 2FA 状态（{probe_error}）")
 
-    enrollment, error = _enroll(flow, token)
+    enrollment, error = _enroll(flow, token, account_id=account_id)
     if error:
         return TwoFactorBindResult(error_message=error)
 
@@ -99,15 +174,49 @@ def enroll_totp(flow: AuthFlow, access_token: str) -> TwoFactorBindResult:
             secret=secret, error_message=f"enroll 给的密钥算不出动态码（不是合法 Base32）: {exc}"
         )
 
-    activated = _activate(flow, token, code, enrollment["session_id"])
-    if activated:
-        return TwoFactorBindResult(secret=secret, error_message=activated)
+    result = TwoFactorBindResult(secret=secret, factor_id=enrollment["factor_id"])
+    try:
+        result.error_message = _activate(
+            flow,
+            token,
+            code,
+            enrollment["session_id"],
+            require_success=replace_existing,
+            account_id=account_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        result.error_message = f"TOTP 激活请求异常（{type(exc).__name__}），已保留密钥"
+    if result.error_message:
+        return result
 
-    _confirm(flow, token)
-    return TwoFactorBindResult(ok=True, secret=secret, factor_id=enrollment["factor_id"])
+    result.error_message = _confirm(flow, token, account_id=account_id)
+    result.ok = not result.error_message
+    return result
 
 
-def bind_totp_inline(flow: AuthFlow, access_token: str = "") -> TwoFactorBindResult:
+def _access_token_expired(token: str, *, skew_seconds: int = 60) -> bool:
+    import base64
+    import json
+
+    parts = str(token or "").split(".")
+    if len(parts) < 2:
+        return False
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        exp = int(claims.get("exp") or 0)
+    except Exception:
+        return False
+    return bool(exp and exp <= int(time.time()) + skew_seconds)
+
+
+def bind_totp_inline(
+    flow: AuthFlow,
+    access_token: str = "",
+    *,
+    replace_existing: bool = False,
+    account_id: str = "",
+) -> TwoFactorBindResult:
     """快路径：直接用注册那条 flow 绑，不重新登录。
 
     任何异常都收成失败结果返回 —— 这一步跑在"号已经注册成功"之后，绝不能因为
@@ -115,9 +224,19 @@ def bind_totp_inline(flow: AuthFlow, access_token: str = "") -> TwoFactorBindRes
     """
     try:
         token = (access_token or "").strip() or (flow.result.access_token or "").strip()
+        if _access_token_expired(token):
+            return TwoFactorBindResult(
+                error_message="Web access_token 已过期，session 无法换出新 token，需要重新登录"
+            )
         if not token:
             return TwoFactorBindResult(error_message="注册会话没有 access_token")
-        return enroll_totp(flow, token)
+        result = enroll_totp(
+            flow,
+            token,
+            replace_existing=replace_existing,
+            account_id=account_id,
+        )
+        return _with_flow_credentials(result, flow.result)
     except Exception as exc:  # noqa: BLE001
         return TwoFactorBindResult(error_message=f"快路径异常: {exc}")
 
@@ -130,6 +249,9 @@ def bind_totp_via_login(
     mail_provider: Optional[MailProvider] = None,
     env_overrides: Optional[dict] = None,
     sms_callback: Optional[Any] = None,
+    totp_secret: str = "",
+    replace_existing: bool = False,
+    account_id: str = "",
 ) -> TwoFactorBindResult:
     """慢路径：新起一条 flow 重走登录正式链，拿到 access_token 再 enroll。
 
@@ -139,18 +261,72 @@ def bind_totp_via_login(
     if not email or not password:
         return TwoFactorBindResult(error_message="缺邮箱或密码，无法重新登录绑定")
 
+    totp_secret = (totp_secret or "").strip()
     try:
+        overrides = dict(env_overrides or {})
         flow = AuthFlow(
             config,
             sms_callback=sms_callback,
-            env_overrides=dict(env_overrides or {}),
+            env_overrides=overrides,
         )
+        if totp_secret:
+            flow.result.totp_secret = totp_secret
+        if replace_existing:
+            if not totp_secret:
+                return TwoFactorBindResult(
+                    error_message="换绑 2FA 必须先有旧 TOTP 密钥，无法完成 MFA 登录"
+                )
+            # run_protocol_login 已经处理密码页、mfa_challenge 和组织工作区选择。
+            # 这里必须走同一套登录状态机，不能回退邮箱 OTP 或注册探测。
+            flow._env_overrides.update(
+                {
+                    "PROTOCOL_LOGIN_NO_SIGNUP": "1",
+                    "OAUTH_REFRESH_ONLY": "0",
+                    "OAUTH_CODEX_RT_BEFORE_CALLBACK": "0",
+                    "OAUTH_CODEX_RT_EXCHANGE": "0",
+                }
+            )
+            auth = flow.run_protocol_login(None, email, password)
+            access_token = str(
+                getattr(auth, "access_token", "")
+                or getattr(flow.result, "access_token", "")
+            ).strip()
+            if not access_token:
+                return TwoFactorBindResult(
+                    error_message="旧 TOTP 登录完成，但会话没有返回 access_token"
+                )
+            workspace_account_id = _resolve_team_workspace_id(
+                flow,
+                access_token,
+                account_id,
+            )
+            result = enroll_totp(
+                flow,
+                access_token,
+                replace_existing=True,
+                account_id=workspace_account_id,
+            )
+            result.workspace_account_id = workspace_account_id
+            return _with_flow_credentials(result, flow.result)
         access_token, error = _login_for_access_token(flow, email, password, mail_provider)
         if error == _ALREADY_BOUND:
             return TwoFactorBindResult(already_bound=True)
         if error:
             return TwoFactorBindResult(error_message=error)
-        return enroll_totp(flow, access_token)
+        workspace_account_id = _resolve_team_workspace_id(
+            flow,
+            access_token,
+            account_id,
+        )
+        result = enroll_totp(
+            flow,
+            access_token,
+            account_id=workspace_account_id,
+        )
+        result.workspace_account_id = workspace_account_id
+        return _with_flow_credentials(result, flow.result)
+    except LoginStateInvalidError:
+        return TwoFactorBindResult(error_message="登录会话已失效（HTTP 409 invalid_state），请前往 ChatGPT 重新登录并手动绑定 2FA")
     except Exception as exc:  # noqa: BLE001
         return TwoFactorBindResult(error_message=f"重新登录绑定异常: {exc}")
 
@@ -158,19 +334,53 @@ def bind_totp_via_login(
 # ── mfa 接口三步 ──
 
 
-def _mfa_headers(flow: AuthFlow, url: str, token: str, *, json_body: bool = False) -> dict:
+def _mfa_headers(
+    flow: AuthFlow,
+    url: str,
+    token: str,
+    *,
+    json_body: bool = False,
+    account_id: str = "",
+) -> dict:
     headers = flow._common_headers(url)
     headers["Authorization"] = f"Bearer {token}"
+    account_id = str(account_id or "").strip()
+    if account_id:
+        headers["ChatGPT-Account-ID"] = account_id
     if json_body:
         headers["Content-Type"] = "application/json"
     return headers
 
 
-def _probe_existing_totp(flow: AuthFlow, token: str) -> tuple[bool, str]:
+def _probe_existing_totp(
+    flow: AuthFlow,
+    token: str,
+    *,
+    account_id: str = "",
+) -> tuple[bool, str]:
     """返回 ``(是否已绑 totp, 查不出来的原因)``。"""
-    resp = flow.session.get(MFA_INFO_URL, headers=_mfa_headers(flow, MFA_INFO_URL, token), timeout=30)
+    resp = flow.session.get(
+        MFA_INFO_URL,
+        headers=_mfa_headers(
+            flow,
+            MFA_INFO_URL,
+            token,
+            account_id=account_id,
+        ),
+        timeout=30,
+    )
     if resp.status_code != 200:
-        return False, f"mfa_info {resp.status_code}"
+        detail = ""
+        try:
+            payload = resp.json() or {}
+            error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            inner = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+            detail = str(
+                error.get("code") or error.get("message") or inner.get("code") or ""
+            )
+        except Exception:
+            detail = ""
+        return False, f"mfa_info {resp.status_code}" + (f" {detail}" if detail else "")
     try:
         info = resp.json() or {}
     except Exception:
@@ -179,12 +389,23 @@ def _probe_existing_totp(flow: AuthFlow, token: str) -> tuple[bool, str]:
     return bool(info.get("mfa_enabled") and factors.get("totp")), ""
 
 
-def _enroll(flow: AuthFlow, token: str) -> tuple[dict, str]:
+def _enroll(
+    flow: AuthFlow,
+    token: str,
+    *,
+    account_id: str = "",
+) -> tuple[dict, str]:
     """POST enroll，返回 ``({secret, session_id, factor_id}, 失败原因)``。"""
     logger.info("[2fa] 申请 TOTP 密钥（服务端只下发这一次）...")
     resp = flow.session.post(
         MFA_ENROLL_URL,
-        headers=_mfa_headers(flow, MFA_ENROLL_URL, token, json_body=True),
+        headers=_mfa_headers(
+            flow,
+            MFA_ENROLL_URL,
+            token,
+            json_body=True,
+            account_id=account_id,
+        ),
         json={"factor_type": "totp"},
         timeout=30,
     )
@@ -204,34 +425,69 @@ def _enroll(flow: AuthFlow, token: str) -> tuple[dict, str]:
     return {"secret": secret, "session_id": session_id, "factor_id": str(factor.get("id") or "")}, ""
 
 
-def _activate(flow: AuthFlow, token: str, code: str, session_id: str) -> str:
+def _activate(
+    flow: AuthFlow,
+    token: str,
+    code: str,
+    session_id: str,
+    *,
+    require_success: bool = False,
+    account_id: str = "",
+) -> str:
     """POST activate_enrollment，成功返回空串。"""
     logger.info("[2fa] 提交动态码激活...")
     resp = flow.session.post(
         MFA_ACTIVATE_URL,
-        headers=_mfa_headers(flow, MFA_ACTIVATE_URL, token, json_body=True),
+        headers=_mfa_headers(
+            flow,
+            MFA_ACTIVATE_URL,
+            token,
+            json_body=True,
+            account_id=account_id,
+        ),
         json={"code": code, "factor_type": "totp", "session_id": session_id},
         timeout=30,
     )
     flow._trace_http("mfa_activate_enrollment", resp)
     if resp.status_code == 200:
+        try:
+            payload = resp.json() or {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        success = payload.get("success")
+        data = payload.get("data")
+        if success is None and isinstance(data, dict):
+            success = data.get("success")
+        if require_success and success is not True:
+            return "激活响应 HTTP 200，但未明确返回 success=true，无法确认新因子已生效"
+        if success is False:
+            return f"激活失败: {describe_error(resp.text)}"
         return ""
     hint = "（429 是提交太频繁，等一个 30 秒窗口换新码再试）" if resp.status_code == 429 else ""
     return f"激活失败 {resp.status_code}: {describe_error(resp.text)}{hint}"
 
 
-def _confirm(flow: AuthFlow, token: str) -> None:
-    """复核一次 mfa_enabled。只记日志：enroll + activate 都 200 就算成功了。"""
+def _confirm(
+    flow: AuthFlow,
+    token: str,
+    *,
+    account_id: str = "",
+) -> str:
     time.sleep(2)
     try:
-        enabled, reason = _probe_existing_totp(flow, token)
+        enabled, reason = _probe_existing_totp(
+            flow,
+            token,
+            account_id=account_id,
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[2fa] 复核 mfa_info 异常（不影响已到手的密钥）: %s", exc)
-        return
+        return f"TOTP 激活后无法复核（{type(exc).__name__}），已保留密钥"
     if enabled:
         logger.info("[2fa] 复核通过：mfa_enabled=true")
-    else:
-        logger.warning("[2fa] enroll/activate 已 200，但复核未看到 mfa_enabled（%s）", reason or "服务端说未启用")
+        return ""
+    return f"TOTP 激活后未确认启用（{reason or '服务端未报告已启用'}），已保留密钥"
 
 
 # ── 慢路径的登录链 ──
@@ -291,17 +547,40 @@ def _login_for_access_token(
         otp_resp = flow.verify_otp(otp_code)
         page_type = flow._extract_page_type(otp_resp)
         continue_url = flow._normalize_continue_url(flow._extract_continue_url_from_step(otp_resp))
+        workspace_path = urllib.parse.urlsplit(continue_url or "").path.lower()
+        if page_type == "workspace" or workspace_path == "/workspace":
+            otp_resp = flow._select_workspace_if_needed(otp_resp)
+            page_type = flow._extract_page_type(otp_resp)
+            continue_url = flow._normalize_continue_url(
+                flow._extract_continue_url_from_step(otp_resp)
+            )
 
     if not continue_url:
-        return "", f"登录链没给出 continue_url（page={page_type or '未知'}）"
+        callback_url = flow._reauthorize_for_session(auth_url) or ""
+    else:
+        callback_url, final_url = flow.follow_redirect_chain(continue_url)
+        if not callback_url and final_url and "/workspace" in final_url:
+            normalized = flow._normalize_continue_url(final_url)
+            if normalized and normalized != final_url:
+                callback_url, final_url = flow.follow_redirect_chain(normalized)
+        if not callback_url:
+            callback_url = flow._reauthorize_for_session(auth_url) or ""
+
+    if not callback_url:
+        return "", f"登录链没给出可消费的回调地址（page={page_type or '未知'}）"
     if flow._is_mfa_challenge_state(page_type, continue_url):
         return "", _ALREADY_BOUND
 
-    if not flow._consume_callback_for_session(continue_url):
-        return "", "消费 callback 失败，拿不到会话"
+    callback_ok = flow._consume_callback_for_session(callback_url)
+    # callback helper 返回 false 时 cookie 也可能已经由中间跳转种下。成功标准必须是
+    # /api/auth/session 是否实际返回 accessToken，不能只看单次跳转的布尔值。
     _session_token, access_token = flow.get_auth_session()
     if not access_token:
-        return "", "登录完成但没拿到 access_token"
+        if need_otp:
+            return "", "邮箱验证码已通过，但登录会话仍未返回 access_token，请前往 ChatGPT 手动绑定 2FA"
+        if not callback_ok:
+            return "", "登录回调未建立会话，且会话接口未返回 access_token，请前往 ChatGPT 手动绑定 2FA"
+        return "", "登录回调已完成，但会话接口未返回 access_token，请前往 ChatGPT 重新登录"
     return access_token, ""
 
 

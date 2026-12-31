@@ -109,7 +109,7 @@ def _register_one(parent_id: str, settings: service.WebPoolSettings, control) ->
             "chatgpt_web_pool_target": settings.target_id,
             "chatgpt_register_flow": "email",
             "chatgpt_registration_mode": "access_token_only",
-            "chatgpt_bind_2fa": "0",
+            "chatgpt_bind_2fa": "1" if settings.bind_2fa else "0",
             "chatgpt_require_rt_ready": "0",
             "chatgpt_require_sms_verified": "0",
             "sms_enabled": "0",
@@ -174,7 +174,7 @@ def _run(task_id: str, settings: service.WebPoolSettings, trigger: str):
             progress=progress, should_continue=should_continue,
             refill_active=bool((tasks._task_store.snapshot(task_id, include_logs=False).get("meta") or {}).get("refill_latched")),
         )
-        if result.errors and (not result.snapshot or not service.target_reached(settings, result.snapshot)):
+        if result.retryable_failure or (result.errors and (not result.snapshot or not service.target_reached(settings, result.snapshot))):
             status = "failed"
             outcome = "failed"
     except service.QuotaUnavailable as exc:
@@ -253,7 +253,7 @@ def enqueue(*, trigger="schedule", background_tasks: BackgroundTasks | None = No
         tasks._task_store.set_progress(task_id, "0/不限" if settings.max_attempts_per_run == 0 else f"0/{settings.max_attempts_per_run}")
         try:
             tasks._persist_task_snapshot(task_id)
-            tasks._log(task_id, "Web 号池独立巡检：先读取远端图片额度；不足才补传/注册，不接手机短信、不补 RT")
+            tasks._log(task_id, "Web 号池独立巡检：优先恢复本地 Web 账号，验证后导入；额度仍不足才注册，不接手机短信、不补 RT")
         except Exception:
             tasks._task_store.finish(task_id, status="failed", success=0, registered=0, skipped=0,
                                      errors=["初始任务持久化失败，未启动注册"])

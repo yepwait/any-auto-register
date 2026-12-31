@@ -74,6 +74,38 @@ class FixedAddressProviderAdapterTests(unittest.TestCase):
         adapter.prime()
         self.assertEqual(adapter._before_ids, set())
 
+    def test_prime_is_idempotent_until_the_mailbox_is_read(self):
+        mailbox = _StubMailbox(ids={"m-1"})
+        mailbox.get_current_ids = mock.Mock(return_value={"m-1"})
+        adapter = FixedAddressProviderAdapter(
+            mailbox, MailboxAccount(email="old@example.com")
+        )
+
+        adapter.prime()
+        adapter.prime()
+        self.assertEqual(mailbox.get_current_ids.call_count, 1)
+
+        adapter.wait_for_otp("old@example.com")
+        adapter.prime()
+        self.assertEqual(mailbox.get_current_ids.call_count, 2)
+
+    def test_resolver_primes_by_default_and_can_defer(self):
+        provider = mock.Mock()
+        with mock.patch(
+            "services.chatgpt_otp_mailbox._build_icloud_provider",
+            return_value=(provider, ""),
+        ):
+            resolved, _ = resolve_otp_mail_provider("alias@icloud.com")
+            self.assertIs(resolved, provider)
+            provider.prime.assert_called_once()
+
+            provider.prime.reset_mock()
+            resolved, _ = resolve_otp_mail_provider(
+                "alias@icloud.com", prime=False
+            )
+            self.assertIs(resolved, provider)
+            provider.prime.assert_not_called()
+
     def test_wait_for_otp_uses_bound_account(self):
         mailbox = _StubMailbox()
         account = MailboxAccount(email="old@example.com", account_id="tok")

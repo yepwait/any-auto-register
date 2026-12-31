@@ -98,14 +98,14 @@ def test_resync_runs_when_pool_already_sufficient_without_new_registration(monke
 
 def test_credential_changes_during_upload_cannot_be_falsely_marked_synced(monkeypatch):
     row = account()
-    client = Mock()
+    client = pool.WebPoolClient(settings())
     def upload(_):
         with Session(pool.engine) as session:
             latest = session.get(AccountModel, row.id)
             extra = latest.get_extra(); extra["access_token"] = "newer-at"
             latest.token = "newer-at"; latest.set_extra(extra); session.add(latest); session.commit()
         return {"imported": True, "ready": True, "quota": 5, "status": "正常"}
-    client.upload.side_effect = upload
+    monkeypatch.setattr(client, "upload", upload)
     pool.upload_account(row.id, settings(), client)
     with Session(pool.engine) as session:
         state = session.get(AccountModel, row.id).get_extra()["sync_statuses"]["chatgpt2api"]
@@ -113,10 +113,10 @@ def test_credential_changes_during_upload_cannot_be_falsely_marked_synced(monkey
     assert state["credential_fingerprint"] == credential_fingerprint("old-at")
 
 
-def test_failed_resync_keeps_old_identity_and_is_retryable():
+def test_failed_resync_keeps_old_identity_and_is_retryable(monkeypatch):
     row = account()
-    client = Mock()
-    client.upload.side_effect = pool.PoolError("sync failed")
+    client = pool.WebPoolClient(settings())
+    monkeypatch.setattr(client, "upload", Mock(side_effect=pool.PoolError("sync failed")))
     with pytest.raises(pool.PoolError): pool.upload_account(row.id, settings(), client)
     with Session(pool.engine) as session:
         state = session.get(AccountModel, row.id).get_extra()["sync_statuses"]["chatgpt2api"]

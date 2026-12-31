@@ -27,6 +27,7 @@ type PoolSettings = {
   max_consecutive_failures: number
   delay_seconds: number
   request_timeout: number
+  bind_2fa: boolean
 }
 
 type PoolConfig = Omit<PoolSettings, 'admin_token'> & { admin_token_configured: boolean }
@@ -125,6 +126,7 @@ const DEFAULTS: PoolSettings = {
   max_consecutive_failures: 3,
   delay_seconds: 5,
   request_timeout: 60,
+  bind_2fa: true,
 }
 
 const TASK_STATUSES: Record<string, { color: string; label: string }> = {
@@ -187,6 +189,7 @@ function toSettings(config: PoolConfigResponse): PoolSettings {
     max_consecutive_failures: config.max_consecutive_failures,
     delay_seconds: config.delay_seconds,
     request_timeout: config.request_timeout,
+    bind_2fa: config.bind_2fa ?? true,
   }
 }
 
@@ -205,6 +208,7 @@ function toConfig(config: PoolConfigResponse): PoolConfig {
     max_consecutive_failures: settings.max_consecutive_failures,
     delay_seconds: settings.delay_seconds,
     request_timeout: settings.request_timeout,
+    bind_2fa: settings.bind_2fa,
     admin_token_configured: Boolean(config.admin_token_configured),
   }
 }
@@ -218,6 +222,16 @@ function knownQuota(snapshot: PoolSnapshot | null | undefined) {
     && typeof snapshot?.remaining_quota === 'number'
     && Number.isFinite(snapshot.remaining_quota)
     && snapshot.remaining_quota >= 0
+}
+
+function knownQuotaFloor(snapshot: PoolSnapshot | null | undefined) {
+  const value = snapshot?.known_remaining_quota
+  return snapshot?.quota_known === false
+    && typeof value === 'number'
+    && Number.isFinite(value)
+    && value >= 0
+    ? value
+    : null
 }
 
 // 反向代理路径前缀是允许的；只拦截会拼出错误接口的具体端点路径。
@@ -431,9 +445,13 @@ export default function ChatgptWebPool() {
   const realtime = status?.realtime
   const realtimeStatus = realtime ? REALTIME_STATUSES[realtime.status] : undefined
   const quotaIsKnown = knownQuota(snapshot)
+  const quotaFloor = knownQuotaFloor(snapshot)
+  const quotaThreshold = config ? (config.refill_below || config.target_value) : null
+  const quotaDecisionKnown = quotaIsKnown
+    || (quotaFloor !== null && quotaThreshold !== null && quotaFloor >= quotaThreshold)
   const availableIsKnown = typeof snapshot?.available_accounts === 'number'
     && Number.isInteger(snapshot.available_accounts) && snapshot.available_accounts >= 0
-  const targetIsKnown = config?.target_mode === 'available_accounts' ? availableIsKnown : quotaIsKnown
+  const targetIsKnown = config?.target_mode === 'available_accounts' ? availableIsKnown : quotaDecisionKnown
   const availableDescription = snapshot?.protocol === 'yukkcat_v3'
     ? '按远端 available，可能包含额度未知或无限账号'
     : snapshot?.protocol === 'legacy'
@@ -533,6 +551,9 @@ export default function ChatgptWebPool() {
           <Form.Item name="daily_registration_limit" label="每日注册上限" tooltip="按 UTC 日累计注册尝试次数，成功或失败都会计数；修改上限不清零当天用量。" extra="0 表示不限。" rules={[{ required: true, type: 'integer', min: 0, max: 1000, message: '请输入 0～1000 的整数，0 表示不限' }]}>
             <InputNumber min={0} max={1000} precision={0} style={{ width: '100%' }} />
           </Form.Item>
+          <Form.Item name="bind_2fa" label="新账号自动绑定 2FA" valuePropName="checked" extra="默认开启。绑定失败不会丢弃已注册账号；成功后的 TOTP 密钥会写入账号记录。">
+            <Switch checkedChildren="绑定" unCheckedChildren="关闭" />
+          </Form.Item>
 
           <Collapse className="admin-collapse" ghost activeKey={advancedOpen} onChange={keys => setAdvancedOpen(typeof keys === 'string' ? [keys] : keys)} items={[{
             key: 'advanced', label: <Space><SettingOutlined /><span>高级设置</span></Space>, forceRender: true,
@@ -619,7 +640,7 @@ export default function ChatgptWebPool() {
             </Descriptions>,
           }, {
             key: 'help', label: '工作方式', children: <div className="admin-note">
-              注册在本项目完成，账号同步给远端使用。Web 注册只取 AT，不接手机短信，不补 RT，不自动外传其他平台。<br />
+              注册在本项目完成，账号同步给远端使用。Web 注册只取 AT，不接手机短信、不补 RT；接码补库补到 RT 后可手动上传 Sub2API，其他平台仍不自动外传。<br />
               收到通知后保存并合并待办，忙后复核；定时检查每 {config.interval_minutes} 分钟兜底。通知被接受不等于补号成功。<br />
               图片额度来自远端最后记录，未知不会按 0 处理；发送端阈值应与这里的策略一致。
             </div>,
@@ -653,6 +674,7 @@ export default function ChatgptWebPool() {
         <Descriptions.Item label="策略">低于 {confirmSettings?.refill_below || confirmSettings?.target_value} 开始，补至 {confirmSettings?.target_value}</Descriptions.Item>
         <Descriptions.Item label="每日上限">{confirmSettings?.daily_registration_limit === 0 ? '不限' : `${confirmSettings?.daily_registration_limit} 次尝试（UTC）`}</Descriptions.Item>
         <Descriptions.Item label="每轮上限">{limitLabel(confirmSettings?.max_attempts_per_run)}</Descriptions.Item>
+        <Descriptions.Item label="新账号 2FA">{confirmSettings?.bind_2fa === false ? '不绑定' : '自动绑定 TOTP'}</Descriptions.Item>
         <Descriptions.Item label="连续失败上限">{confirmSettings?.max_consecutive_failures === 0 ? '不限（不按连续失败次数停止）' : `${limitLabel(confirmSettings?.max_consecutive_failures)}后停止本轮`}</Descriptions.Item>
       </Descriptions>
       {confirmSettings?.max_attempts_per_run === 0 && confirmSettings.max_consecutive_failures === 0 ? <Paragraph type="warning" style={{ marginTop: 12 }}>每轮与连续失败均不限，可能持续注册并重复产生邮箱费用；每日上限为 0 时也不限制当天次数。目标达标、手动停止、配置变更或额度/请求异常仍会结束。</Paragraph> : null}

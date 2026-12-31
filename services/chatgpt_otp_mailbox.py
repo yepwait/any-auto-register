@@ -49,6 +49,7 @@ class ICloudAliasMailProvider(MailProvider):
         self._poll_interval = max(float(poll_interval), 0.5)
         self._log = log_fn or logger.info
         self._seen: set[str] = set()
+        self._primed = False
         self._task_control = None
         self._attempt_id = None
 
@@ -64,9 +65,12 @@ class ICloudAliasMailProvider(MailProvider):
             self._log = log_fn
 
     def prime(self) -> None:
+        if self._primed:
+            return
         """记下现有邮件，免得把上一轮的旧码当成本轮的。"""
         try:
             self._seen = {self._message_id(item) for item in self._fetch()}
+            self._primed = True
         except Exception as exc:
             logger.debug("iCloud 隐私邮箱 %s 基线读取失败: %s", self._address, exc)
 
@@ -77,6 +81,7 @@ class ICloudAliasMailProvider(MailProvider):
         issued_after: Optional[float] = None,
     ) -> str:
         deadline = time.monotonic() + max(int(timeout or 0), 1)
+        self._primed = False
         # Apple 转发有延迟，时间窗放宽 30 秒，否则常把唯一那封码信判成旧信
         cutoff = (issued_after - 30) if issued_after else None
 
@@ -102,6 +107,32 @@ class ICloudAliasMailProvider(MailProvider):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"iCloud 隐私邮箱 {self._address} 未收到验证码")
             self._sleep(min(self._poll_interval, deadline - time.monotonic()))
+
+    def peek_otp(
+        self,
+        email_addr: str,
+        issued_after: Optional[float] = None,
+        wait: float = 0.0,
+    ) -> Optional[str]:
+        deadline = time.monotonic() + max(float(wait or 0), 0.0)
+        self._primed = False
+        cutoff = (issued_after - 30) if issued_after else None
+        while True:
+            self._checkpoint()
+            try:
+                messages = self._fetch()
+            except Exception:
+                messages = []
+            for item in messages:
+                received_at = self._received_at(item)
+                if cutoff and received_at and received_at < cutoff:
+                    continue
+                code = extract_otp(self._searchable_text(item))
+                if code:
+                    return code
+            if time.monotonic() >= deadline:
+                return None
+            self._sleep(min(self._poll_interval, max(0.0, deadline - time.monotonic())))
 
     def _checkpoint(self) -> None:
         if self._task_control is not None:
@@ -156,6 +187,7 @@ def resolve_otp_mail_provider(
     log_fn: Optional[Callable[[str], None]] = None,
     task_control=None,
     attempt_id=None,
+    prime: bool = True,
 ) -> tuple[Optional[MailProvider], str]:
     """给已注册账号的邮箱地址找一个能收验证码的 provider。
 
@@ -186,7 +218,8 @@ def resolve_otp_mail_provider(
             _bind_task_control(
                 provider, task_control=task_control, attempt_id=attempt_id, log_fn=log_fn
             )
-            _prime(provider)
+            if prime:
+                _prime(provider)
             return provider, ""
         if reason:
             reasons.append(reason)

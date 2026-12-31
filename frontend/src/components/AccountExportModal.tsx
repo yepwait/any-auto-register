@@ -11,6 +11,9 @@ export type AccountExportFilters = {
   status?: string
   plus_status?: string
   sms_verified?: string
+  two_factor_status?: string
+  quality_status?: string
+  cleanup_status?: string
   created_at_start?: string
   created_at_end?: string
 }
@@ -20,6 +23,7 @@ type ExportFormat = {
   label: string
   description: string
   extension: string
+  max_accounts: number | null
   sample: string
 }
 
@@ -37,6 +41,7 @@ type AccountExportModalProps = {
   filters: AccountExportFilters
   selectedIds: number[]
   filteredTotal: number
+  allowFilteredScope?: boolean
 }
 
 // 预览框里放不下几千行，也没人会去读；超出的部分只报个数字。
@@ -54,6 +59,7 @@ export function AccountExportModal({
   filters,
   selectedIds,
   filteredTotal,
+  allowFilteredScope = true,
 }: AccountExportModalProps) {
   const [formats, setFormats] = useState<ExportFormat[]>([])
   const [formatId, setFormatId] = useState('')
@@ -63,7 +69,8 @@ export function AccountExportModal({
   const [result, setResult] = useState<{ key: string; data: ExportPreview | null } | null>(null)
 
   // 勾了行就默认导所选，没勾就默认导当前筛选；用户改过之后以用户的选择为准。
-  const scope = scopeChoice ?? (selectedIds.length > 0 ? 'selected' : 'filtered')
+  const scope = scopeChoice
+    ?? (!allowFilteredScope || selectedIds.length > 0 ? 'selected' : 'filtered')
 
   // 父组件每次渲染都新建 filters / selectedIds 两个对象，直接进依赖数组会把预览
   // 请求打成死循环。这里把它们压成字符串再还原，effect 只在内容真变了时才重跑。
@@ -76,6 +83,10 @@ export function AccountExportModal({
     }),
     [filtersKey, selectionKey],
   )
+  const selectedFormat = formats.find((item) => item.id === formatId)
+  const scopeCount = scope === 'selected' ? selectedIds.length : filteredTotal
+  const cardinalityError =
+    selectedFormat?.max_accounts != null && scopeCount > selectedFormat.max_accounts
 
   useEffect(() => {
     if (!open || formats.length > 0) return
@@ -91,7 +102,7 @@ export function AccountExportModal({
   const requestKey = `${scope}|${formatId}|${filtersKey}|${selectionKey}`
 
   useEffect(() => {
-    if (!open || !formatId || emptySelection) return
+    if (!open || !formatId || emptySelection || cardinalityError) return
 
     const body: Record<string, unknown> = { format: formatId, platform: request.filters.platform }
     if (scope === 'selected') {
@@ -101,6 +112,9 @@ export function AccountExportModal({
       if (request.filters.status) body.status = request.filters.status
       if (request.filters.plus_status) body.plus_status = request.filters.plus_status
       if (request.filters.sms_verified) body.sms_verified = request.filters.sms_verified
+      if (request.filters.two_factor_status) body.two_factor_status = request.filters.two_factor_status
+      if (request.filters.quality_status) body.quality_status = request.filters.quality_status
+      if (request.filters.cleanup_status) body.cleanup_status = request.filters.cleanup_status
       if (request.filters.created_at_start) body.created_at_start = request.filters.created_at_start
       if (request.filters.created_at_end) body.created_at_end = request.filters.created_at_end
     }
@@ -119,10 +133,11 @@ export function AccountExportModal({
     return () => {
       cancelled = true
     }
-  }, [open, formatId, scope, emptySelection, requestKey, request])
+  }, [open, formatId, scope, emptySelection, cardinalityError, requestKey, request])
 
-  const shown = result?.key === requestKey ? result.data : null
-  const loading = !emptySelection && Boolean(formatId) && result?.key !== requestKey
+  const shown = !cardinalityError && result?.key === requestKey ? result.data : null
+  const loading =
+    !emptySelection && !cardinalityError && Boolean(formatId) && result?.key !== requestKey
 
   const close = () => {
     setScopeChoice(null)
@@ -141,7 +156,10 @@ export function AccountExportModal({
 
   const download = () => {
     if (!shown?.content) return
-    const blob = new Blob([`\uFEFF${shown.content}`], { type: 'text/plain;charset=utf-8;' })
+    const isJson = shown.filename.toLowerCase().endsWith('.json')
+    const blob = new Blob([isJson ? shown.content : `\uFEFF${shown.content}`], {
+      type: isJson ? 'application/json;charset=utf-8' : 'text/plain;charset=utf-8',
+    })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -150,7 +168,6 @@ export function AccountExportModal({
     URL.revokeObjectURL(url)
   }
 
-  const selectedFormat = formats.find((item) => item.id === formatId)
   const empty = !shown?.content
 
   return (
@@ -180,7 +197,9 @@ export function AccountExportModal({
           buttonStyle="solid"
           options={[
             { value: 'selected', label: `所选 ${selectedIds.length} 个`, disabled: selectedIds.length === 0 },
-            { value: 'filtered', label: `当前筛选 ${filteredTotal} 个` },
+            ...(allowFilteredScope
+              ? [{ value: 'filtered', label: `当前筛选 ${filteredTotal} 个` }]
+              : []),
           ]}
         />
         <Select
@@ -201,14 +220,20 @@ export function AccountExportModal({
           </Text>
         ) : null}
         <Alert
-          type="info"
+          type={cardinalityError ? 'warning' : 'info'}
           showIcon
           message={
-            shown
+            cardinalityError
+              ? `该格式每次只能导出 ${selectedFormat?.max_accounts} 个账号`
+              : shown
               ? `命中 ${shown.total} 个账号，导出 ${shown.lines} 行`
               : '选择范围与格式后生成预览'
           }
-          description="空字段照样占位，按 ---- 切列不会错位；单列格式会跳过没有该字段的账号。"
+          description={
+            cardinalityError
+              ? `当前范围有 ${scopeCount} 个账号，请只勾选 1 个账号，或把筛选结果缩小到 1 个。`
+              : '空字段照样占位，按 ---- 切列不会错位；单列格式会跳过没有该字段的账号。'
+          }
         />
         <Input.TextArea
           value={shown ? previewText(shown.content) : ''}

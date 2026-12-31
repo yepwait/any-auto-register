@@ -3089,6 +3089,11 @@ class LuckMailMailbox(BaseMailbox):
         )
 
 
+class OutlookOAuthExpiredError(RuntimeError):
+    reason = "oauth_authorization_expired"
+    message = "微软邮箱 OAuth 授权已过期，请重新授权"
+
+
 class OutlookMailboxBackend(ABC):
     """Outlook 收信后端策略。"""
 
@@ -3197,9 +3202,8 @@ class OutlookImapMailboxBackend(OutlookMailboxBackend):
                     self.mailbox._log(f"[微软邮箱][IMAP] folder={folder} IMAP 登录成功")
                     status, _ = self._select_folder(imap_conn, folder)
                     if status != "OK":
-                        self.mailbox._log(
-                            f"[微软邮箱][IMAP] folder={folder} select 失败: status={status}"
-                        )
+                        detail = "跳过不可用的可选文件夹" if status == "NO" and folder in ("Deleted Items", "Trash") else "select 失败"
+                        self.mailbox._log(f"[微软邮箱][IMAP] folder={folder} {detail}: status={status}")
                         continue
                     status, data = imap_conn.uid("search", None, "ALL")
                     if status != "OK":
@@ -3273,13 +3277,15 @@ class OutlookImapMailboxBackend(OutlookMailboxBackend):
                             continue
                         if code in exclude_codes:
                             self.mailbox._log(
-                                f"[微软邮箱][IMAP] folder={folder} 跳过已尝试验证码: {code}"
+                                f"[微软邮箱][IMAP] folder={folder} 跳过已尝试验证码"
                             )
                             continue
                         self.mailbox._log(
-                            f"[微软邮箱][IMAP] folder={folder} 验证码提取成功: {code}"
+                            f"[微软邮箱][IMAP] folder={folder} 验证码提取成功"
                         )
                         return code
+                except OutlookOAuthExpiredError:
+                    raise
                 except Exception as exc:
                     self.mailbox._log(
                         f"[微软邮箱][IMAP] folder={folder} IMAP 查询异常: {exc}"
@@ -3408,6 +3414,23 @@ class OutlookGraphMailboxBackend(OutlookMailboxBackend):
                 preferred_backend=self.backend_name,
             )
 
+        otp_sent_at = kwargs.get("otp_sent_at")
+        try:
+            otp_cutoff = float(otp_sent_at) - 5 if otp_sent_at else None
+        except (TypeError, ValueError):
+            otp_cutoff = None
+
+        def received_at(message: dict[str, Any]) -> float:
+            raw = str((message or {}).get("receivedDateTime") or "").strip()
+            if not raw:
+                return 0.0
+            try:
+                from datetime import datetime
+
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return 0.0
+
         def poll_once() -> Optional[str]:
             nonlocal _token_refreshed
             access_token = self.mailbox._get_oauth_access_token(
@@ -3433,6 +3456,10 @@ class OutlookGraphMailboxBackend(OutlookMailboxBackend):
                         f"[微软邮箱][Graph] folder={folder} message_total={len(messages)} new_count={len(new_messages)}"
                     )
                     for message in new_messages:
+                        if otp_cutoff:
+                            message_ts = received_at(message)
+                            if not message_ts or message_ts < otp_cutoff:
+                                continue
                         subject = str(message.get("subject") or "").strip()
                         text = self.mailbox._graph_message_text(message)
                         self.mailbox._log(
@@ -3460,11 +3487,11 @@ class OutlookGraphMailboxBackend(OutlookMailboxBackend):
                             continue
                         if code in exclude_codes:
                             self.mailbox._log(
-                                f"[微软邮箱][Graph] folder={folder} 跳过已尝试验证码: {code}"
+                                f"[微软邮箱][Graph] folder={folder} 跳过已尝试验证码"
                             )
                             continue
                         self.mailbox._log(
-                            f"[微软邮箱][Graph] folder={folder} 验证码提取成功: {code}"
+                            f"[微软邮箱][Graph] folder={folder} 验证码提取成功"
                         )
                         return code
                 except Exception as exc:
@@ -3490,6 +3517,10 @@ class OutlookGraphMailboxBackend(OutlookMailboxBackend):
                                 seen.add(seen_key)
                                 new_messages.append(message)
                             for message in new_messages:
+                                if otp_cutoff:
+                                    message_ts = received_at(message)
+                                    if not message_ts or message_ts < otp_cutoff:
+                                        continue
                                 subject = str(message.get("subject") or "").strip()
                                 text = self.mailbox._graph_message_text(message)
                                 if keyword_lower and keyword_lower not in text.lower():
@@ -3506,9 +3537,11 @@ class OutlookGraphMailboxBackend(OutlookMailboxBackend):
                                         code = self.mailbox._safe_extract(text, code_pattern)
                                 if code and code not in exclude_codes:
                                     self.mailbox._log(
-                                        f"[微软邮箱][Graph] folder={folder} 刷新 token 后验证码提取成功: {code}"
+                                        f"[微软邮箱][Graph] folder={folder} 刷新 token 后验证码提取成功"
                                     )
                                     return code
+                        except OutlookOAuthExpiredError:
+                            raise
                         except Exception as retry_exc:
                             self.mailbox._log(
                                 f"[微软邮箱][Graph] folder={folder} 刷新 token 后仍然失败: {retry_exc}"
@@ -3629,7 +3662,9 @@ class OutlookMailbox(BaseMailbox):
         mail_import_source: str = "",
         proxy: str = None,
     ):
-        self._lock = threading.Lock()
+        self._oauth_expired_account: MailboxAccount | None = None
+        self._quarantined_account: MailboxAccount | None = None
+        self._quarantine_reason: str = ""
         self._mail_import_source = str(mail_import_source or "").strip().lower()
         self._pool_account_type = self._resolve_pool_account_type(mail_import_source)
         self._proxy = build_requests_proxy_config(proxy)
@@ -3789,6 +3824,7 @@ class OutlookMailbox(BaseMailbox):
                         )
                     raise RuntimeError("微软邮箱账号池为空，请先在设置页批量导入")
 
+                reserved_at = _utcnow()
                 payload = {
                     "id": account.id,
                     "email": account.email,
@@ -3797,10 +3833,11 @@ class OutlookMailbox(BaseMailbox):
                     "refresh_token": account.refresh_token,
                     "account_type": getattr(account, "account_type", "microsoft_oauth"),
                     "mailapi_url": getattr(account, "mailapi_url", ""),
+                    "reserved_at": reserved_at,
                 }
                 account.status = "in_use"
-                account.last_used = _utcnow()
-                account.updated_at = _utcnow()
+                account.last_used = reserved_at
+                account.updated_at = reserved_at
                 session.add(account)
                 session.commit()
                 return payload
@@ -3820,7 +3857,7 @@ class OutlookMailbox(BaseMailbox):
             if account_type == "mailapi_url"
             else ("oauth" if client_id and refresh_token else "password")
         )
-        self._log(f"[微软邮箱] 取出账号: {email}（已从本地池移除）")
+        self._log(f"[微软邮箱] 取出账号: {email}（已从可用池领取）")
         self._log(
             "[微软邮箱] 账号认证信息: "
             f"has_password={bool(password)} "
@@ -3844,83 +3881,75 @@ class OutlookMailbox(BaseMailbox):
                 "outlook_backend": self._backend_name,
             },
         )
+        self._reserved_at = payload["reserved_at"]
         self._last_account = mailbox_account
+        self._quarantined_account = None
+        self._quarantine_reason = ""
         return mailbox_account
 
-    def requeue_account(self, account: MailboxAccount) -> None:
-        from sqlmodel import Session, select
+    def _is_quarantined(self, account: MailboxAccount) -> bool:
+        return account is self._oauth_expired_account or account is self._quarantined_account
+
+    def quarantine_account(self, account: MailboxAccount, reason: str = "") -> None:
+        """标记当前领取的邮箱为不可用毒丸号，阻止本次失败后回池。"""
+        if getattr(self, "_last_account", None) is not account:
+            return
+        self._quarantined_account = account
+        self._quarantine_reason = str(reason or "").strip()
+
+    def _update_reserved_status(self, account: MailboxAccount, status: str) -> bool:
+        from sqlalchemy import update
+        from sqlmodel import Session
         from core.db import engine, OutlookAccountModel, _utcnow
 
-        email = str(getattr(account, "email", "") or "").strip()
-        extra = getattr(account, "extra", None) or {}
-        if not email:
-            return
+        if getattr(self, "_last_account", None) is not account:
+            return False
+        row = OutlookAccountModel
+        # 更新当前领取而非按地址覆盖导入记录：删除/重导或被另一轮领取的行不能被旧任务改回去。
+        statement = update(row).where(
+            row.id == int(account.account_id),
+            row.email == account.email,
+            row.last_used == self._reserved_at,
+            row.enabled.is_(True),
+            row.status.in_(("in_use", "failed", "used")),
+        )
+        if account is self._oauth_expired_account:
+            extra = account.extra or {}
+            statement = statement.where(
+                self._account_type_matches(row.account_type, "microsoft_oauth"),
+                row.client_id == extra.get("client_id"),
+                row.refresh_token == extra.get("refresh_token"),
+            )
+        with Session(engine) as session:
+            result = session.exec(statement.values(status=status, updated_at=_utcnow()))
+            session.commit()
+            return result.rowcount > 0
 
-        password = str(extra.get("password") or "")
-        client_id = str(extra.get("client_id") or "")
-        refresh_token = str(extra.get("refresh_token") or "")
-        account_type = self._normalize_account_type(extra.get("account_type"))
-        mailapi_url = str(extra.get("mailapi_url") or "")
+    def requeue_account(self, account: MailboxAccount) -> None:
+        if not self._is_quarantined(account) and self._update_reserved_status(account, "available"):
+            self._log(f"[微软邮箱] 账号已回退到本地池: {account.email}")
 
-        with self._lock:
-            with Session(engine) as session:
-                existing = session.exec(
-                    select(OutlookAccountModel).where(OutlookAccountModel.email == email)
-                ).first()
-                if existing:
-                    existing.password = password
-                    existing.client_id = client_id
-                    existing.refresh_token = refresh_token
-                    existing.account_type = account_type
-                    existing.mailapi_url = mailapi_url
-                    existing.enabled = True
-                    existing.status = "available"
-                    existing.updated_at = _utcnow()
-                    session.add(existing)
-                else:
-                    session.add(
-                        OutlookAccountModel(
-                            email=email,
-                            password=password,
-                            client_id=client_id,
-                            refresh_token=refresh_token,
-                            account_type=account_type,
-                            mailapi_url=mailapi_url,
-                            enabled=True,
-                            status="available",
-                            created_at=_utcnow(),
-                            updated_at=_utcnow(),
-                        )
-                    )
-                session.commit()
-        self._log(f"[微软邮箱] 账号已回退到本地池: {email}")
+    def finalize_account_attempt(self, account: MailboxAccount, *, succeeded: bool) -> None:
+        if account is self._oauth_expired_account:
+            if self._update_reserved_status(account, "failed"):
+                self._log(f"[微软邮箱] OAuth 授权已过期，账号已标记异常并退出可用池: {account.email}")
+        elif account is self._quarantined_account:
+            if self._update_reserved_status(account, "failed"):
+                suffix = f"（{self._quarantine_reason}）" if self._quarantine_reason else ""
+                self._log(f"[微软邮箱] 账号已隔离并退出可用池: {account.email}{suffix}")
+        elif not succeeded:
+            self.requeue_account(account)
 
     def set_account_status(self, account: MailboxAccount, status: str) -> None:
         """更新已领取邮箱的生命周期状态，保留原始导入记录。"""
-        allowed = {"available", "in_use", "used", "failed"}
         normalized = str(status or "").strip().lower()
-        if normalized not in allowed:
+        if normalized not in {"available", "in_use", "used", "failed"}:
             raise ValueError(f"未知邮箱池状态: {status}")
-        from sqlmodel import Session, select
-        from core.db import engine, OutlookAccountModel, _utcnow
-
-        email = str(getattr(account, "email", "") or "").strip()
-        account_id = str(getattr(account, "account_id", "") or "").strip()
-        with self._lock:
-            with Session(engine) as session:
-                row = None
-                if account_id.isdigit():
-                    row = session.get(OutlookAccountModel, int(account_id))
-                if row is None and email:
-                    row = session.exec(
-                        select(OutlookAccountModel).where(OutlookAccountModel.email == email)
-                    ).first()
-                if row is None:
-                    return
-                row.status = normalized
-                row.updated_at = _utcnow()
-                session.add(row)
-                session.commit()
+        if account is self._oauth_expired_account:
+            return
+        if account is self._quarantined_account and normalized != "failed":
+            return
+        self._update_reserved_status(account, normalized)
 
     def _token_endpoints(self) -> list[str]:
         if self._token_endpoint:
@@ -3979,6 +4008,26 @@ class OutlookMailbox(BaseMailbox):
             candidates.append(key)
         return candidates
 
+    @staticmethod
+    def _is_expired_oauth_grant(response_text: str) -> bool:
+        import re
+
+        try:
+            error = json.loads(response_text)
+        except ValueError:
+            return False
+        if not isinstance(error, dict) or str(error.get("error", "")).casefold() != "invalid_grant":
+            return False
+        description = str(error.get("error_description") or "").strip().casefold()
+        # AADSTS70000/invalid_grant also covers scope errors; require explicit expiry.
+        grant = r"(?:the (?:refresh )?grant|refresh[ _-]token)"
+        if "aadsts70000:" in description:
+            grant = rf"(?:{grant}|the token)"
+        return bool(re.search(
+            rf"\b{grant}\s+(?:(?:has|is|was)\s+)?expired(?=$|[.!;,:]|\s+(?:due to|because)\b)",
+            description,
+        ))
+
     def probe_oauth_availability(
         self,
         *,
@@ -4000,6 +4049,7 @@ class OutlookMailbox(BaseMailbox):
         import requests
 
         last_error = ""
+        expiry_result = None
         for endpoint in self._token_endpoints():
             endpoint = str(endpoint or "").strip()
             if not endpoint:
@@ -4035,9 +4085,19 @@ class OutlookMailbox(BaseMailbox):
                     )
                     continue
 
-                body_text = str(resp.text or "")[:500]
+                raw_body = str(resp.text or "")
+                body_text = raw_body[:500]
                 if resp.status_code >= 400:
                     self._log(f"[微软邮箱] OAuth token 失败响应: {body_text[:200]}")
+                    if resp.status_code == 400 and self._is_expired_oauth_grant(raw_body):
+                        expiry_result = {
+                            "ok": False,
+                            "reason": OutlookOAuthExpiredError.reason,
+                            "message": OutlookOAuthExpiredError.message,
+                            "status_code": resp.status_code,
+                            "endpoint": endpoint,
+                            "scope_label": scope_label,
+                        }
                     lowered = body_text.lower()
                     if "invalid_grant" in lowered and "service abuse mode" in lowered:
                         return {
@@ -4085,6 +4145,8 @@ class OutlookMailbox(BaseMailbox):
                     )
                     continue
 
+        if expiry_result is not None:
+            return expiry_result
         return {
             "ok": False,
             "reason": "oauth_token_failed",
@@ -4112,7 +4174,7 @@ class OutlookMailbox(BaseMailbox):
                 "expires_in": probe.get("expires_in", 0),
                 "endpoint": probe.get("endpoint", ""),
             }
-        self._log(f"[微软邮箱] OAuth token 获取失败，回退密码登录: {email}")
+        self._log(f"[微软邮箱] OAuth token 获取失败: {email} [{probe.get('reason') or ''}]")
         return {"reason": str(probe.get("reason") or "")}
 
     def _fetch_oauth_token(
@@ -4137,6 +4199,8 @@ class OutlookMailbox(BaseMailbox):
         *,
         preferred_backend: str | None = None,
     ) -> str:
+        if account is self._oauth_expired_account:
+            raise OutlookOAuthExpiredError(OutlookOAuthExpiredError.message)
         extra = account.extra or {}
         client_id = str(extra.get("client_id") or "").strip()
         refresh_token = str(extra.get("refresh_token") or "").strip()
@@ -4160,6 +4224,10 @@ class OutlookMailbox(BaseMailbox):
             refresh_token=refresh_token,
             preferred_backend=cache_key,
         )
+        if bundle.get("reason") == OutlookOAuthExpiredError.reason:
+            # 基线读取允许失败，不能依赖异常一直传到注册任务的清理逻辑。
+            self._oauth_expired_account = account
+            raise OutlookOAuthExpiredError(OutlookOAuthExpiredError.message)
         access_token = str(bundle.get("access_token") or "").strip()
         if cache_key == "graph":
             extra["_oauth_backend_capability"] = (
@@ -4271,6 +4339,8 @@ class OutlookMailbox(BaseMailbox):
                             "[微软邮箱] OAuth token 为 IMAP scope，自动切换 IMAP XOAUTH2"
                         )
                         override = "imap"
+                except OutlookOAuthExpiredError:
+                    raise
                 except Exception as exc:
                     # 中文备注：Graph token 获取失败时交给 IMAP 后端重试，避免把错误吞成“没有邮件”。
                     self._log(f"[微软邮箱] Graph token 获取失败，自动切换 IMAP: {exc}")
@@ -4447,6 +4517,23 @@ class OutlookMailbox(BaseMailbox):
             before_ids=before_ids,
             code_pattern=code_pattern,
             **kwargs,
+        )
+
+    def peek_latest_code(
+        self,
+        account: MailboxAccount,
+        *,
+        issued_after: float | None = None,
+        timeout: int = 2,
+    ) -> str:
+        backend = self._resolve_backend(account)
+        return backend.wait_for_code(
+            account,
+            keyword="",
+            timeout=max(1, int(timeout)),
+            before_ids=set(),
+            otp_sent_at=issued_after,
+            exclude_codes=set(),
         )
 
 

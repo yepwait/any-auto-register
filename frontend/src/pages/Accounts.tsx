@@ -1,9 +1,10 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
 import {
   Table,
   Card,
   Button,
+  Checkbox,
   Input,
   InputNumber,
   Select,
@@ -16,7 +17,6 @@ import {
   Dropdown,
   Typography,
   Alert,
-  DatePicker,
   Switch,
   theme,
 } from 'antd'
@@ -33,13 +33,17 @@ import {
   SyncOutlined,
   KeyOutlined,
   FilterOutlined,
+  SafetyCertificateOutlined,
+  TeamOutlined,
+  ExperimentOutlined,
+  CheckCircleOutlined,
 } from '@ant-design/icons'
 import { AccountExportModal } from '@/components/AccountExportModal'
+import { AccountFilterBar } from '@/components/AccountFilterBar'
 import { ChatGPTBind2faSwitch } from '@/components/ChatGPTBind2faSwitch'
 import { ChatGPTRegisterFlowSelect } from '@/components/ChatGPTRegisterFlowSelect'
 import { ChatGPTRegistrationModeSwitch } from '@/components/ChatGPTRegistrationModeSwitch'
 import { TaskLogPanel } from '@/components/TaskLogPanel'
-import { AdminPageHeader } from '@/components/admin/AdminPage'
 import { useTableViewport } from '@/hooks/useTableViewport'
 import type { TaskKind } from '@/components/TaskLogPanel'
 import { PaymentOperationDrawer } from '@/components/payments/PaymentOperationDrawer'
@@ -47,6 +51,7 @@ import { usePersistentChatGPTBind2fa } from '@/hooks/usePersistentChatGPTBind2fa
 import { usePersistentChatGPTRegisterFlow } from '@/hooks/usePersistentChatGPTRegisterFlow'
 import { usePersistentChatGPTRegistrationMode } from '@/hooks/usePersistentChatGPTRegistrationMode'
 import { parseBooleanConfigValue } from '@/lib/configValueParsers'
+import { hasInvalidFilterRange, loadAccountFilterState, type AccountFilterState } from '@/lib/accountFilters'
 import { buildChatGPTRegistrationRequestAdapter } from '@/lib/chatgptRegistrationRequestAdapter'
 import { apiFetch } from '@/lib/utils'
 import { normalizeExecutorForPlatform } from '@/lib/platforms'
@@ -67,6 +72,15 @@ const STATUS_COLORS: Record<string, string> = {
   deleted: 'volcano',
 }
 
+const STATUS_LABELS: Record<string, string> = {
+  registered: '已注册',
+  trial: '试用中',
+  subscribed: '已订阅',
+  expired: '已过期',
+  invalid: '已失效',
+  deleted: '已删除/停用',
+}
+
 // 纯前端动作，不发请求，所以不和后端的 action id 抢命名空间
 const COPY_TOTP_ACTION_ID = '__copy_totp_secret'
 
@@ -85,6 +99,11 @@ const TASK_BACKED_ACTIONS: Record<
   string,
   { endpoint: string; kind: TaskKind; body: (accountId: number) => Record<string, unknown> }
 > = {
+  login: {
+    endpoint: '/tasks/chatgpt-login',
+    kind: 'chatgpt_login',
+    body: (accountId) => ({ account_ids: [accountId], only_missing_login: false, delay_seconds: 0 }),
+  },
   backfill_refresh_token: {
     endpoint: '/tasks/backfill-rt',
     kind: 'backfill_rt',
@@ -94,6 +113,16 @@ const TASK_BACKED_ACTIONS: Record<
     endpoint: '/tasks/bind-2fa',
     kind: 'bind_2fa',
     body: (accountId) => ({ account_ids: [accountId], only_missing_2fa: false, delay_seconds: 0 }),
+  },
+  rotate_2fa: {
+    endpoint: '/tasks/bind-2fa',
+    kind: 'rotate_2fa',
+    body: (accountId) => ({
+      account_ids: [accountId],
+      replace_existing: true,
+      only_missing_2fa: false,
+      delay_seconds: 0,
+    }),
   },
 }
 
@@ -115,8 +144,28 @@ function normalizeAccount(account: any) {
   const cliproxySync = syncStatuses.cliproxyapi && typeof syncStatuses.cliproxyapi === 'object' ? syncStatuses.cliproxyapi : {}
   const webPoolSync = syncStatuses.chatgpt2api && typeof syncStatuses.chatgpt2api === 'object' ? syncStatuses.chatgpt2api : {}
   const chatgptLocal = extra.chatgpt_local && typeof extra.chatgpt_local === 'object' ? extra.chatgpt_local : {}
+  const chatgptTeam = extra.chatgpt_team && typeof extra.chatgpt_team === 'object' ? extra.chatgpt_team : {}
   const plusCheck = extra.plus_check && typeof extra.plus_check === 'object' ? extra.plus_check : {}
+  const qualityMark = extra.chatgpt_quality_mark && typeof extra.chatgpt_quality_mark === 'object'
+    ? extra.chatgpt_quality_mark
+    : {}
+  const qualityStatus = ['normal', 'degraded', 'rate_limited', 'both'].includes(String(qualityMark.status || ''))
+    ? String(qualityMark.status)
+    : ''
+  const ccfpCheck = extra.ccfingerprint && typeof extra.ccfingerprint === 'object' ? extra.ccfingerprint : {}
+  const cleanupStatus = String(account.cleanup_status || '')
+  const cleanupReason = String(account.cleanup_reason || '')
   const totpSecret = String(extra.totp_secret || '')
+  const twoFactorBound = extra.chatgpt_2fa?.bound ?? Boolean(totpSecret)
+  const twoFactorRotation =
+    extra.two_factor_rotation && typeof extra.two_factor_rotation === 'object'
+      ? extra.two_factor_rotation
+      : {}
+  const twoFactorState = twoFactorBound === true
+    ? 'bound'
+    : totpSecret
+      ? 'pending'
+      : 'unbound'
   const smsVerification = extra.sms_verification && typeof extra.sms_verification === 'object' ? extra.sms_verification : {}
   return {
     ...account,
@@ -125,8 +174,18 @@ function normalizeAccount(account: any) {
     sub2apiSync,
     cliproxySync,
     chatgptLocal,
+    chatgptTeam,
     plusCheck,
+    qualityMark,
+    qualityStatus,
+    ccfpCheck,
+    cleanupStatus,
+    cleanupReason,
+    cleanupDeletable: Boolean(account.cleanup_deletable),
     totpSecret,
+    twoFactorBound,
+    twoFactorState,
+    twoFactorRotation,
     smsVerification,
     webPoolOnly: extra.account_purpose === 'chatgpt_web_pool' || ['1', 'true'].includes(String(extra.chatgpt_web_only).toLowerCase()),
     webPoolSync,
@@ -185,6 +244,8 @@ function codexStateMeta(state?: string) {
       return { color: 'error', label: '未授权' }
     case 'payment_required':
       return { color: 'warning', label: '需付费/权限' }
+    case 'workspace_deactivated':
+      return { color: 'warning', label: '工作区已停用' }
     case 'quota_exhausted':
       return { color: 'warning', label: '额度耗尽' }
     case 'skipped_auth_invalid':
@@ -196,15 +257,37 @@ function codexStateMeta(state?: string) {
   }
 }
 
-type SmsVerification = { verified?: unknown; country?: string }
+type SmsVerification = {
+  verified?: unknown
+  country?: string
+  manual?: boolean
+  source?: string
+  at?: string
+}
+
+type RefreshAttempt = {
+  strategy?: string
+  ok?: boolean
+  http_status?: number
+  error_code?: string
+}
 
 type AccountProbe = {
+  checked_at?: string
   auth?: {
     state?: string
     message?: string
-    refresh_attempts?: { strategy?: string; ok?: boolean }[]
+    checked_at?: string
+    refresh_attempts?: RefreshAttempt[]
   }
-  codex?: { state?: string; message?: string }
+  subscription?: {
+    plan?: string
+    checked_at?: string
+    workspace_plan_type?: string
+    workspace_status?: 'active' | 'inactive' | 'not_found' | 'unknown'
+    workspace_error_code?: string
+  }
+  codex?: { state?: string; message?: string; checked_at?: string }
 }
 
 type WebPoolSync = {
@@ -215,19 +298,54 @@ type WebPoolSync = {
   checked_at?: string
 }
 
-function smsVerificationMeta(verification?: SmsVerification) {
-  if (verification?.verified === true) {
-    return { color: 'success', label: `已接码${verification.country ? ` (${verification.country})` : ''}` }
-  }
-  return { color: 'default', label: '无接码记录' }
+const SMS_VERIFIED_VALUES = new Set(['1', 'true', 'yes', 'y', 'verified'])
+
+function isSmsVerified(verification?: SmsVerification) {
+  if (!verification) return false
+  if (typeof verification.verified === 'boolean') return verification.verified
+  return SMS_VERIFIED_VALUES.has(String(verification.verified ?? '').trim().toLowerCase())
 }
 
-function rtProbeMeta(probe: AccountProbe | undefined, hasRefreshToken: boolean) {
+function smsVerificationMeta(verification?: SmsVerification) {
+  if (isSmsVerified(verification)) {
+    const suffix = verification?.manual
+      ? ' (手动)'
+      : verification?.country
+        ? ` (${verification.country})`
+        : ''
+    const title = verification?.manual
+      ? [
+        '手动标记为已接码',
+        verification.at ? `标记时间：${formatSyncTime(verification.at)}` : '',
+      ].filter(Boolean).join('\n')
+      : undefined
+    return { color: 'success', label: `已接码${suffix}`, title }
+  }
+  return { color: 'default', label: '无接码记录', title: '可在账号详情或「接码标记」中手动设置' }
+}
+
+function refreshAttemptTitle(attempt: RefreshAttempt) {
+  const strategy = attempt.strategy === 'oauth' ? 'OAuth' : 'Session'
+  const code = typeof attempt.error_code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(attempt.error_code)
+    ? attempt.error_code : ''
+  return [
+    `${strategy} 刷新${attempt.ok ? '成功' : '失败'}`,
+    attempt.http_status ? `HTTP ${attempt.http_status}` : '',
+    code,
+  ].filter(Boolean).join(' · ')
+}
+
+function rtProbeMeta(probe: AccountProbe | undefined, hasRefreshToken: boolean): { color: string; label: string; title?: string } {
   // 只有 OAuth 刷新尝试能直接说明 RT 结果，AT/Codex 探测保留各自的含义。
   const attempts = probe?.auth?.refresh_attempts
   const oauthAttempt = Array.isArray(attempts) ? attempts.findLast((attempt) => attempt?.strategy === 'oauth') : undefined
-  if (oauthAttempt?.ok === true) return { color: 'success', label: 'RT 刷新成功' }
-  if (oauthAttempt?.ok === false) return { color: 'warning', label: 'RT 刷新失败' }
+  if (typeof oauthAttempt?.ok === 'boolean') {
+    return {
+      color: oauthAttempt.ok ? 'success' : 'warning',
+      label: oauthAttempt.ok ? 'RT 刷新成功' : 'RT 刷新失败',
+      title: refreshAttemptTitle(oauthAttempt),
+    }
+  }
 
   const codexState = probe?.codex?.state
   if (codexState && !['not_checked', 'skipped_auth_invalid', 'unknown'].includes(codexState)) {
@@ -239,16 +357,29 @@ function rtProbeMeta(probe: AccountProbe | undefined, hasRefreshToken: boolean) 
   return { color: 'default', label: hasRefreshToken ? '有 RT · 未检测' : '无 RT · 未检测' }
 }
 
-function WebPoolSyncSummary({ sync }: { sync: WebPoolSync }) {
+function WebPoolSyncSummary({ sync, compact = false }: { sync: WebPoolSync; compact?: boolean }) {
   const needsResync = sync.needs_resync === true
   const color = needsResync ? 'warning' : sync.ready ? 'success' : sync.imported ? 'warning' : 'default'
   const label = needsResync
     ? '凭证更新待同步'
     : sync.ready ? 'Web 远端已确认可用' : sync.imported ? '已入 Web 池，未确认可用' : 'Web 账号待上传'
+  const shortLabel = needsResync
+    ? 'Web 待同步'
+    : sync.ready ? 'Web 可用' : sync.imported ? 'Web 已入池' : 'Web 待上传'
+  const title = [
+    label,
+    sync.checked_at ? `上次同步：${formatSyncTime(sync.checked_at)}` : '',
+    sync.imported ? `上次记录图片额度：${sync.quota ?? '-'}` : '',
+    needsResync ? '本地凭证已更新，等待同步后重新确认 Web 可用性。' : '',
+  ].filter(Boolean).join('\n')
+
+  if (compact) {
+    return <Tag color={color} title={title}>{shortLabel}</Tag>
+  }
 
   return (
     <Space direction="vertical" size={2}>
-      <Tag color={color} title={sync.checked_at ? `上次同步：${formatSyncTime(sync.checked_at)}` : undefined}>
+      <Tag color={color} title={title}>
         {label}
       </Tag>
       {needsResync ? <Text type="secondary" style={{ fontSize: 12 }}>本地凭证已更新，等待同步后重新确认 Web 可用性。</Text> : null}
@@ -259,19 +390,192 @@ function WebPoolSyncSummary({ sync }: { sync: WebPoolSync }) {
   )
 }
 
-const PLUS_TRIAL_FILTERS = [
-  { value: 'trial_eligible', label: '可领首月免费' },
-  { value: 'plus_active', label: 'Plus 生效中' },
-  { value: 'free', label: 'Free' },
-  { value: 'banned', label: '封号' },
-  { value: 'token_invalid', label: '凭证失效' },
-  { value: 'unchecked', label: '未检测' },
+const CLEANUP_DELETABLE_FILTERS = new Set(['deletable', 'openai_deleted', 'mailbox_locked', 'marked'])
+
+const joinFilterValues = (values: string[]) => values.join(',')
+
+const QUALITY_MARK_ACTIONS = [
+  { key: 'normal', label: '标记为正常' },
+  { key: 'degraded', label: '标记为降智' },
+  { key: 'rate_limited', label: '标记为限流' },
+  { key: 'both', label: '标记为降智 + 限流' },
+  { type: 'divider' as const },
+  { key: 'unmarked', label: '清除质量标记' },
 ]
 
-type PlusCheck = { status?: string; message?: string; checked_at?: string }
+const SMS_VERIFICATION_ACTIONS = [
+  { key: 'verified', label: '标记为已接码' },
+  { key: 'unverified', label: '清除接码记录' },
+]
+
+const QUALITY_MARK_LABELS: Record<string, string> = {
+  normal: '正常',
+  degraded: '降智',
+  rate_limited: '限流',
+  both: '降智 + 限流',
+  unmarked: '未标记',
+}
+
+function qualityMarkMeta(status?: string) {
+  switch (status) {
+    case 'normal':
+      return { color: 'success', label: '正常' }
+    case 'degraded':
+      return { color: 'orange', label: '降智' }
+    case 'rate_limited':
+      return { color: 'volcano', label: '限流' }
+    case 'both':
+      return { color: 'error', label: '降智+限流' }
+    default:
+      return { color: 'default', label: '未标记' }
+  }
+}
+
+function cleanupStatusMeta(status?: string) {
+  switch (status) {
+    case 'openai_deleted':
+      return { color: 'error', label: '可删除 · 已停用' }
+    case 'mailbox_locked':
+      return { color: 'volcano', label: '可删除 · 无2FA' }
+    case 'marked':
+      return { color: 'warning', label: '可删除 · 已标记' }
+    case 'recoverable':
+      return { color: 'success', label: '不可删 · 可恢复' }
+    case 'review':
+      return { color: 'gold', label: '待确认' }
+    default:
+      return { color: 'default', label: '未判断' }
+  }
+}
+
+type TeamSeatCapacity = {
+  status: 'known' | 'unavailable'
+  total_seats: number | null
+  used_seats: number | null
+  available_seats: number | null
+  pending_invites?: number
+  pending_seat_reservations?: number
+  invitable_seats?: number | null
+  invites_complete?: boolean
+  is_full: boolean | null
+  plan_type?: string
+  active_until?: string
+  checked_at?: string
+}
+
+type TeamWorkspaceSummary = {
+  workspace_id: string
+  workspace_name: string
+  plan?: string
+  plan_type?: string
+  role?: string
+  owner_account_id: number
+  owner_email: string
+  member_count: number
+  pending_count: number
+  capacity: TeamSeatCapacity
+  checked_at: string
+}
+
+type TeamWorkspaceCandidate = {
+  account_id: number
+  email: string
+  status: string
+  plan: string
+  sms_verified: boolean
+  role: string
+  workspace_id: string
+  workspace_name: string
+  login_sources: string[]
+  can_password_login: boolean
+  team_hint: boolean
+  owner_hint: boolean
+}
+
+type TeamWorkspaceOverview = {
+  workspaces: TeamWorkspaceSummary[]
+  candidates: TeamWorkspaceCandidate[]
+}
+
+type TeamWorkspaceSnapshot = {
+  owner: {
+    account_id: number
+    email: string
+    role?: string
+  }
+  workspace: {
+    workspace_id: string
+    workspace_name?: string
+    plan?: string
+    plan_type?: string
+    role?: string
+  }
+  checked_at: string
+  warnings: string[]
+  capacity: TeamSeatCapacity
+  members: Array<{
+    email: string
+    local_account?: { account_id: number } | null
+  }>
+  invites: Array<{
+    email: string
+    local_account?: { account_id: number } | null
+  }>
+  counts: {
+    members: number
+    pending_invites: number
+  }
+}
+
+function teamRoleCanInvite(role?: string) {
+  const normalized = String(role || '').trim().toLowerCase().replace(/_/g, '-')
+  return ['owner', 'admin', 'account-owner', 'account-admin', 'workspace-owner', 'workspace-admin']
+    .includes(normalized)
+}
+
+function teamCapacityMeta(capacity?: TeamSeatCapacity | null) {
+  if (
+    !capacity
+    || capacity.status !== 'known'
+    || capacity.total_seats == null
+    || capacity.used_seats == null
+  ) {
+    return { color: 'default', label: '席位数未同步' }
+  }
+  if (capacity.invitable_seats == null || capacity.invites_complete === false) {
+    return { color: 'warning', label: '待邀请未同步' }
+  }
+  if (capacity.is_full) {
+    return { color: 'error', label: '已满' }
+  }
+  return { color: 'success', label: `可再邀请 ${capacity.invitable_seats}` }
+}
+
+function teamWorkspaceOptionLabel(workspace: TeamWorkspaceSummary) {
+  const capacity = workspace.capacity
+  const seatText = capacity?.status === 'known'
+    ? (
+      capacity.invitable_seats == null
+        ? `席位 ${capacity.used_seats ?? '-'}/${capacity.total_seats ?? '-'}`
+        : capacity.is_full
+          ? `已满 ${capacity.used_seats ?? '-'}/${capacity.total_seats ?? '-'}`
+          : `可邀请 ${capacity.invitable_seats} 席`
+    )
+    : '席位未同步'
+  return [
+    workspace.workspace_name || workspace.workspace_id,
+    `${workspace.member_count} 人`,
+    `${workspace.pending_count} 待邀请`,
+    seatText,
+  ].join(' · ')
+}
 
 function plusTrialMeta(status?: string) {
   switch ((status || '').toLowerCase()) {
+    case 'team_active':
+      return { color: 'processing', label: 'Team 已生效' }
+    case 'team_inactive':
+      return { color: 'warning', label: 'Team/Enterprise 已停用' }
     case 'trial_eligible':
       return { color: 'success', label: '可领首月免费' }
     case 'plus_active':
@@ -287,11 +591,120 @@ function plusTrialMeta(status?: string) {
   }
 }
 
+type PlanRecord = {
+  chatgptTeam?: {
+    status?: string
+    checked_at?: string
+    workspace_name?: string
+    workspace_id?: string
+    plan?: string
+    plan_type?: string
+  }
+  plusCheck?: {
+    status?: string
+    checked_at?: string
+    plan?: string
+    workspace_name?: string
+    workspace_id?: string
+    workspace_account_id?: string
+    workspace_plan_type?: string
+    workspace_plan?: string
+    workspace_kind?: string
+  }
+  chatgptLocal?: AccountProbe
+}
+
+function accountPlanKind(record: PlanRecord): 'team' | 'team_inactive' | 'plus' | 'free' | 'unknown' {
+  const teamStatus = String(record?.chatgptTeam?.status || '').toLowerCase()
+  const teamPlan = String(
+    record?.chatgptTeam?.plan
+      || record?.chatgptTeam?.plan_type
+      || '',
+  ).toLowerCase()
+  const teamStatusInactive = ['inactive', 'cancelled', 'expired', 'deleted'].includes(teamStatus)
+  const checkStatus = String(record?.plusCheck?.status || '').toLowerCase()
+  const hasTeamWorkspace = Boolean(record?.chatgptTeam?.workspace_id)
+  const teamIsExplicitlyActive = hasTeamWorkspace && teamStatus === 'active'
+  if (teamStatusInactive || (checkStatus === 'team_inactive' && !teamIsExplicitlyActive)) return 'team_inactive'
+  if (
+    hasTeamWorkspace
+    && (
+      teamStatus === 'active'
+      || ['team', 'business', 'chatgptbusinessplan', 'enterprise'].includes(teamPlan)
+    )
+  ) {
+    return 'team'
+  }
+
+  const plusWorkspaceId = String(
+    record?.plusCheck?.workspace_account_id
+      || record?.plusCheck?.workspace_id
+      || '',
+  ).trim()
+  const plusWorkspacePlan = String(
+    record?.plusCheck?.workspace_plan_type
+      || record?.plusCheck?.workspace_plan
+      || record?.plusCheck?.workspace_kind
+      || '',
+  ).toLowerCase()
+  if (
+    plusWorkspaceId
+    && ['team', 'business', 'chatgptbusinessplan', 'enterprise', 'edu', 'k12'].includes(plusWorkspacePlan)
+  ) {
+    return 'team'
+  }
+
+  const checkKind =
+    checkStatus === 'team_active'
+      ? 'team'
+      : checkStatus === 'plus_active'
+        ? 'plus'
+        : checkStatus === 'free' || checkStatus === 'trial_eligible'
+          ? 'free'
+          : 'unknown'
+  if (['banned', 'token_invalid', 'error', 'no_access_token'].includes(checkStatus)) {
+    return 'unknown'
+  }
+
+  const localPlan = String(record?.chatgptLocal?.subscription?.plan || '').toLowerCase()
+  const localKind =
+    ['team', 'business', 'chatgptbusinessplan', 'enterprise'].includes(localPlan)
+      ? 'team'
+      : localPlan === 'plus'
+        ? 'plus'
+        : localPlan === 'free'
+          ? 'free'
+          : 'unknown'
+  if (checkKind !== 'unknown' && localKind !== 'unknown') {
+    const checkTime = Date.parse(String(record?.plusCheck?.checked_at || ''))
+    const localTime = Date.parse(String(record?.chatgptLocal?.subscription?.checked_at || ''))
+    return Number.isFinite(localTime) && (!Number.isFinite(checkTime) || localTime > checkTime)
+      ? localKind
+      : checkKind
+  }
+  return checkKind !== 'unknown' ? checkKind : localKind
+}
+
+function accountPlanMeta(record: PlanRecord) {
+  const kind = accountPlanKind(record)
+  if (kind === 'team_inactive') {
+    const plan = record.chatgptTeam?.plan || record.chatgptTeam?.plan_type
+      || record.plusCheck?.plan || record.plusCheck?.workspace_plan_type
+    return { color: 'warning', label: String(plan).toLowerCase() === 'enterprise' ? 'Enterprise 已停用' : 'Team 已停用' }
+  }
+  if (kind === 'team') return { color: 'processing', label: 'Team' }
+  if (kind === 'plus') return { color: 'success', label: 'Plus' }
+  if (kind === 'free') return { color: 'default', label: 'Free' }
+  return plusTrialMeta(record?.plusCheck?.status)
+}
+
 function planMeta(plan?: string) {
   switch ((plan || '').toLowerCase()) {
     case 'plus':
       return { color: 'success', label: 'Plus' }
     case 'team':
+    case 'business':
+    case 'chatgptbusinessplan':
       return { color: 'processing', label: 'Team' }
     case 'enterprise':
       return { color: 'processing', label: 'Enterprise' }
@@ -394,11 +807,12 @@ function DetailSection({ title, children }: { title: string; children: React.Rea
   )
 }
 
-function LocalProbeSummary({ probe }: { probe: any }) {
+function LocalProbeSummary({ probe }: { probe?: AccountProbe }) {
   const checkedAt = probe?.checked_at || probe?.auth?.checked_at || probe?.subscription?.checked_at || probe?.codex?.checked_at
   const auth = probe?.auth || {}
   const subscription = probe?.subscription || {}
   const codex = probe?.codex || {}
+  const attempts = Array.isArray(auth.refresh_attempts) ? auth.refresh_attempts : []
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -409,6 +823,9 @@ function LocalProbeSummary({ probe }: { probe: any }) {
       </div>
       <SummaryField label="探测时间" value={checkedAt ? formatSyncTime(checkedAt) : ''} />
       <SummaryField label="认证信息" value={auth.message} code />
+      {attempts.filter((attempt) => attempt?.strategy === 'oauth' || attempt?.strategy === 'session').map((attempt, index) => (
+        <SummaryField key={index} label="刷新尝试" value={refreshAttemptTitle(attempt)} />
+      ))}
       <SummaryField label="工作区套餐" value={subscription.workspace_plan_type} />
       <SummaryField label="Codex 信息" value={codex.message} code />
     </div>
@@ -543,6 +960,62 @@ function TotpSecretAlert({ secret }: { secret: string }) {
   )
 }
 
+function TwoFactorRotationAlert({
+  rotation,
+  email,
+}: {
+  rotation: any
+  email?: string
+}) {
+  const status = String(rotation?.status || '')
+  const candidateSecret = String(rotation?.candidate_secret || '')
+  if (!status && !candidateSecret) return null
+
+  if (status === 'completed') {
+    return (
+      <Alert
+        type="success"
+        showIcon
+        message="2FA 已换绑"
+        description={rotation?.at ? `完成时间：${formatSyncTime(String(rotation.at))}` : undefined}
+      />
+    )
+  }
+
+  if (candidateSecret) {
+    return (
+      <Alert
+        type="warning"
+        showIcon
+        message="换绑激活结果待确认，旧密钥已保留"
+        description={(
+          <Space direction="vertical" size={6} style={{ width: '100%' }}>
+            <Text>请分别用旧密钥和新密钥登录 ChatGPT，安全设置中哪一个能通过就以哪一个为准。</Text>
+            <Text
+              style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' }}
+              copyable={{ text: candidateSecret, tooltips: ['复制候选新密钥', '已复制'] }}
+            >
+              {candidateSecret}
+            </Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              候选新密钥只保存在账号详情中，任务日志不会输出密钥。{email ? ` 账号：${email}` : ''}
+            </Text>
+          </Space>
+        )}
+      />
+    )
+  }
+
+  return (
+    <Alert
+      type={status === 'failed_before_activation' ? 'error' : 'warning'}
+      showIcon
+      message={status === 'failed_before_activation' ? '2FA 换绑失败，旧密钥未覆盖' : '2FA 换绑状态待确认'}
+      description={String(rotation?.message || '请打开账号详情核对当前状态。')}
+    />
+  )
+}
+
 function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => void; actions: any[] }) {
   const [resultOpen, setResultOpen] = useState(false)
   const [resultTitle, setResultTitle] = useState('')
@@ -608,7 +1081,9 @@ function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => vo
 
   const handleAction = async (actionId: string) => {
     if (runningActionId) return
-    const actionLabel = actions.find((item) => item.id === actionId)?.label || actionId
+    const actionLabel = actionId === 'rotate_2fa'
+      ? '换绑 2FA'
+      : actions.find((item) => item.id === actionId)?.label || actionId
     const toastKey = `account-action:${acc?.id}:${actionId}`
 
     if (actionId === COPY_TOTP_ACTION_ID) {
@@ -623,6 +1098,18 @@ function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => vo
 
     if (actionId === 'payment_channel_link' || actionId === 'payment_channel_pay') {
       setPaymentOpen(true)
+      return
+    }
+
+    if (actionId === 'rotate_2fa') {
+      Modal.confirm({
+        title: `确认换绑 ${acc.email} 的 2FA？`,
+        content: '系统会用现有旧 TOTP 完成登录，再申请新因子。换绑成功后旧密钥可能立即失效。',
+        okText: '确认换绑',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => runAsTask(actionId, actionLabel),
+      })
       return
     }
 
@@ -689,6 +1176,9 @@ function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => vo
 
   const menuItems: MenuProps['items'] = [
     ...(acc.totpSecret
+      ? [{ key: 'rotate_2fa', label: '换绑 2FA' }]
+      : []),
+    ...(acc.totpSecret
       ? [{ key: COPY_TOTP_ACTION_ID, label: '复制 2FA 密钥' }]
       : []),
     ...actions.map((a) => ({
@@ -722,13 +1212,26 @@ function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => vo
         footer={null}
         width={620}
         maskClosable={false}
+        centered
+        styles={{
+          content: { display: 'flex', flexDirection: 'column', height: 'min(760px, calc(100dvh - 32px))' },
+          header: { flexShrink: 0 },
+          body: { display: 'flex', flex: 1, flexDirection: 'column', minHeight: 0, overflowY: 'auto' },
+        }}
       >
+        {taskModalKind === 'bind_2fa' || taskModalKind === 'rotate_2fa' ? (
+          <div style={{ flexShrink: 0, marginBottom: 8 }}>
+            <Button size="small" icon={<LinkOutlined />} href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">
+              前往 ChatGPT 手动绑定
+            </Button>
+          </div>
+        ) : null}
         {taskModalKind === 'bind_2fa' && acc.totpSecret ? (
           <div style={{ marginBottom: 12 }}>
             <TotpSecretAlert secret={acc.totpSecret} />
           </div>
         ) : null}
-        {actionTaskId ? <TaskLogPanel taskId={actionTaskId} kind={taskModalKind} onDone={onRefresh} /> : null}
+        {actionTaskId ? <TaskLogPanel taskId={actionTaskId} kind={taskModalKind} onDone={onRefresh} fitHeight /> : null}
       </Modal>
       <Modal
         title={resultTitle}
@@ -808,24 +1311,82 @@ function ActionMenu({ acc, onRefresh, actions }: { acc: any; onRefresh: () => vo
 }
 
 export default function Accounts() {
-  const { platform } = useParams<{ platform: string }>()
+  const { platform = 'chatgpt' } = useParams<{ platform: string }>()
   const { token } = theme.useToken()
-  const [currentPlatform, setCurrentPlatform] = useState(platform || 'chatgpt')
+  const [filterState, setFilterState] = useState(() => loadAccountFilterState(platform))
+  const { platform: currentPlatform, filters } = filterState
+  const {
+    filterStatus, filterPlusStatus, filterSmsVerified, filterTwoFactorStatus,
+    filterQualityStatus, filterCleanupStatus, createdAtStart, createdAtEnd,
+  } = filters
   const [accounts, setAccounts] = useState<any[]>([])
   const [platformActions, setPlatformActions] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [loading, setLoading] = useState(false)
+  const loadSequence = useRef(0)
   const [search, setSearch] = useState('')
-  const [filterStatus, setFilterStatus] = useState('')
-  const [filterPlusStatus, setFilterPlusStatus] = useState('')
-  const [filterSmsVerified, setFilterSmsVerified] = useState('')
-  const [createdAtStart, setCreatedAtStart] = useState('')
-  const [createdAtEnd, setCreatedAtEnd] = useState('')
-  const [dateFiltersOpen, setDateFiltersOpen] = useState(false)
   const { viewportRef, bodyHeight } = useTableViewport()
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
+  const [teamInviteEmails, setTeamInviteEmails] = useState<string[]>([])
+  const [teamInviteLoading, setTeamInviteLoading] = useState(false)
+  const [teamInviteModalOpen, setTeamInviteModalOpen] = useState(false)
+  const [teamInviteWorkspaces, setTeamInviteWorkspaces] = useState<TeamWorkspaceSummary[]>([])
+  const [teamInviteCandidates, setTeamInviteCandidates] = useState<TeamWorkspaceCandidate[]>([])
+  const [teamInviteCandidatesLoading, setTeamInviteCandidatesLoading] = useState(false)
+  const [teamInviteWorkspaceId, setTeamInviteWorkspaceId] = useState<string>()
+  const [teamInviteInviteeIds, setTeamInviteInviteeIds] = useState<number[]>([])
+  const [teamInviteSnapshot, setTeamInviteSnapshot] = useState<TeamWorkspaceSnapshot | null>(null)
+  const [teamInviteSnapshotLoading, setTeamInviteSnapshotLoading] = useState(false)
+  const [teamInviteSnapshotError, setTeamInviteSnapshotError] = useState('')
+  const teamInviteRequestRef = useRef(0)
+  const teamInviteOverviewRequestRef = useRef(0)
+  const [teamInviteSeatType, setTeamInviteSeatType] = useState('default')
+  const [teamInviteTaskId, setTeamInviteTaskId] = useState<string | null>(null)
+  const [teamInviteStarting, setTeamInviteStarting] = useState(false)
+  const [emailCodeLoading, setEmailCodeLoading] = useState(false)
+  const [latestEmailCode, setLatestEmailCode] = useState<{
+    code: string
+    email: string
+    provider?: string
+    checked_at?: string
+  } | null>(null)
+
+  const teamInviteMemberOptions = useMemo(() => {
+    const existingEmails = new Set([
+      ...(teamInviteSnapshot?.members || []),
+      ...(teamInviteSnapshot?.invites || []),
+    ].map((item) => String(item.email || '').trim().toLowerCase()))
+    const ownerAccountId = Number(
+      teamInviteSnapshot?.owner.account_id
+      || teamInviteWorkspaces.find(
+        (item) => item.workspace_id === teamInviteWorkspaceId,
+      )?.owner_account_id
+      || 0,
+    )
+    return teamInviteCandidates
+      .filter((item) => Number(item.account_id) !== ownerAccountId)
+      .map((item) => {
+        const inTeam = existingEmails.has(String(item.email || '').trim().toLowerCase())
+        const missingSms = !item.sms_verified
+        return {
+          value: Number(item.account_id),
+          disabled: inTeam || missingSms,
+          label: [
+            item.email,
+            item.plan,
+            inTeam ? '已在 Team/待邀请' : '',
+            missingSms ? '无接码记录' : '',
+          ].filter(Boolean).join(' · '),
+        }
+      })
+  }, [
+    teamInviteCandidates,
+    teamInviteSnapshot,
+    teamInviteWorkspaceId,
+    teamInviteWorkspaces,
+  ])
 
   const [registerModalOpen, setRegisterModalOpen] = useState(false)
   const [addModalOpen, setAddModalOpen] = useState(false)
@@ -833,6 +1394,8 @@ export default function Accounts() {
   const [exportModalOpen, setExportModalOpen] = useState(false)
   const [detailModalOpen, setDetailModalOpen] = useState(false)
   const [currentAccount, setCurrentAccount] = useState<any>(null)
+  const verificationEmail = String(currentAccount?.extra?.bound_email || currentAccount?.email || '').trim()
+  const isOutlookMailbox = /@(outlook|hotmail|live|msn)\.com$/i.test(verificationEmail)
 
   const [registerForm] = Form.useForm()
   const [addForm] = Form.useForm()
@@ -847,6 +1410,10 @@ export default function Accounts() {
   const [importLoading, setImportLoading] = useState(false)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [registerLoading, setRegisterLoading] = useState(false)
+  const [unrecoverableLoading, setUnrecoverableLoading] = useState(false)
+  const [cleanupDeleteLoading, setCleanupDeleteLoading] = useState(false)
+  const [qualityMarkLoading, setQualityMarkLoading] = useState(false)
+  const [smsMarkLoading, setSmsMarkLoading] = useState(false)
   const [batchUploadLoading, setBatchUploadLoading] = useState<'' | `${BatchUploadActionId}_${'all' | 'selected'}`>('')
   const [statusSyncLoading, setStatusSyncLoading] = useState<
     'probe_selected' | 'probe_all' | 'remote_selected' | 'remote_all' | 'plus_selected' | 'plus_all' | ''
@@ -855,24 +1422,57 @@ export default function Accounts() {
   const [backfillRtLoading, setBackfillRtLoading] = useState(false)
   const [backfillRtTaskId, setBackfillRtTaskId] = useState<string | null>(null)
   const [backfillRtForm] = Form.useForm()
+  const [bind2faModalOpen, setBind2faModalOpen] = useState(false)
+  const [bind2faLoading, setBind2faLoading] = useState(false)
+  const [bind2faTaskId, setBind2faTaskId] = useState<string | null>(null)
+  const [bind2faForm] = Form.useForm()
+  const [rotate2faModalOpen, setRotate2faModalOpen] = useState(false)
+  const [rotate2faLoading, setRotate2faLoading] = useState(false)
+  const [rotate2faTaskId, setRotate2faTaskId] = useState<string | null>(null)
+  const [rotate2faAccountIds, setRotate2faAccountIds] = useState<number[]>([])
+  const [rotate2faIgnoredCount, setRotate2faIgnoredCount] = useState(0)
+  const [rotate2faForm] = Form.useForm()
+  const [loginModalOpen, setLoginModalOpen] = useState(false)
+  const [loginLoading, setLoginLoading] = useState(false)
+  const [loginTaskId, setLoginTaskId] = useState<string | null>(null)
+  const [loginForm] = Form.useForm()
+  const [ccfpModalOpen, setCcfpModalOpen] = useState(false)
+  const [ccfpLoading, setCcfpLoading] = useState(false)
+  const [ccfpTaskId, setCcfpTaskId] = useState<string | null>(null)
+  const [ccfpForm] = Form.useForm()
+
+  const changeFilters = (next: AccountFilterState) => {
+    setFilterState(next)
+    if (next.filters !== filters) {
+      setPage(1)
+      setSelectedRowKeys([])
+    }
+  }
 
   useEffect(() => {
-    if (platform) setCurrentPlatform(platform)
-  }, [platform])
+    if (platform === currentPlatform) return
+    setFilterState(loadAccountFilterState(platform))
+    setPage(1)
+    setSelectedRowKeys([])
+  }, [platform, currentPlatform])
 
   useEffect(() => {
     if (!detailModalOpen || !currentAccount) return
     detailForm.setFieldsValue({
       status: currentAccount.status,
       token: currentAccount.token,
+      sms_verified: isSmsVerified(currentAccount.smsVerification),
     })
   }, [detailModalOpen, currentAccount, detailForm])
 
+  const invalidFilterRange = hasInvalidFilterRange(filters)
   const load = useCallback(async () => {
-    if (createdAtStart && createdAtEnd && new Date(createdAtStart).getTime() > new Date(createdAtEnd).getTime()) {
+    const sequence = ++loadSequence.current
+    if (invalidFilterRange) {
       message.warning('开始时间不能晚于结束时间')
       setAccounts([])
       setTotal(0)
+      setLoading(false)
       return
     }
 
@@ -880,18 +1480,22 @@ export default function Accounts() {
     try {
       const params = new URLSearchParams({ platform: currentPlatform, page: String(page), page_size: String(pageSize) })
       if (search) params.set('email', search)
-      if (filterStatus) params.set('status', filterStatus)
-      if (filterPlusStatus) params.set('plus_status', filterPlusStatus)
-      if (filterSmsVerified) params.set('sms_verified', filterSmsVerified)
+      if (filterStatus.length) params.set('status', joinFilterValues(filterStatus))
+      if (filterPlusStatus.length) params.set('plus_status', joinFilterValues(filterPlusStatus))
+      if (filterSmsVerified.length) params.set('sms_verified', joinFilterValues(filterSmsVerified))
+      if (filterTwoFactorStatus.length) params.set('two_factor_status', joinFilterValues(filterTwoFactorStatus))
+      if (filterQualityStatus.length) params.set('quality_status', joinFilterValues(filterQualityStatus))
+      if (filterCleanupStatus.length) params.set('cleanup_status', joinFilterValues(filterCleanupStatus))
       if (createdAtStart) params.set('created_at_start', createdAtStart)
       if (createdAtEnd) params.set('created_at_end', createdAtEnd)
       const data = await apiFetch(`/accounts?${params}`)
+      if (sequence !== loadSequence.current) return
       setAccounts((data.items || []).map(normalizeAccount))
       setTotal(data.total)
     } finally {
-      setLoading(false)
+      if (sequence === loadSequence.current) setLoading(false)
     }
-  }, [currentPlatform, search, filterStatus, filterPlusStatus, filterSmsVerified, createdAtStart, createdAtEnd, page, pageSize])
+  }, [currentPlatform, search, filterStatus, filterPlusStatus, filterSmsVerified, filterTwoFactorStatus, filterQualityStatus, filterCleanupStatus, createdAtStart, createdAtEnd, invalidFilterRange, page, pageSize])
 
   useEffect(() => {
     load()
@@ -940,6 +1544,289 @@ export default function Accounts() {
     load()
   }
 
+  const handleMarkUnrecoverable = async () => {
+    if (currentPlatform !== 'chatgpt') return
+    const selectedIds = Array.from(selectedRowKeys)
+      .map(Number)
+      .filter((value) => Number.isInteger(value) && value > 0)
+    const selected = selectedIds.length > 0
+    const body = {
+      account_ids: selectedIds,
+      all_filtered: !selected,
+      email: selected ? '' : search,
+      status: selected ? '' : joinFilterValues(filterStatus),
+      plus_status: selected ? '' : joinFilterValues(filterPlusStatus),
+      sms_verified: selected ? '' : joinFilterValues(filterSmsVerified),
+      two_factor_status: selected ? '' : joinFilterValues(filterTwoFactorStatus),
+      quality_status: selected ? '' : joinFilterValues(filterQualityStatus),
+      cleanup_status: selected ? '' : joinFilterValues(filterCleanupStatus),
+      dry_run: true,
+    }
+
+    setUnrecoverableLoading(true)
+    try {
+      const preview = await apiFetch('/accounts/mark-unrecoverable-deleted', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as {
+        matched: number
+        already_deleted?: number
+        ignored?: number
+        items?: Array<{ id: number; email: string; reason?: string; last_login_message?: string }>
+      }
+
+      if (!preview.matched) {
+        message.info(
+          preview.already_deleted
+            ? `没有新的可标记账号；${preview.already_deleted} 个已经是已删除状态`
+            : '没有找到有明确证据的可清理账号',
+        )
+        return
+      }
+
+      const items = preview.items || []
+      Modal.confirm({
+        title: `发现 ${preview.matched} 个可清理账号`,
+        width: 640,
+        content: (
+          <div>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="只标记有明确证据的账号"
+              description="包括 OpenAI 已明确删除/停用，以及邮箱授权失效且没有 2FA、无法重新登录的账号。普通 401、超时、代理错误，以及未明确停用且有 TOTP 的账号不会进入列表。"
+            />
+            <div style={{ maxHeight: 220, overflow: 'auto', fontSize: 12 }}>
+              {items.slice(0, 20).map((item) => (
+                <div key={item.id} style={{ padding: '4px 0', borderBottom: '1px solid var(--border-color, #f0f0f0)' }}>
+                  <Text strong>{item.email || `#${item.id}`}</Text>
+                  <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                    {item.reason || item.last_login_message || '有明确的删除或不可恢复证据'}
+                  </div>
+                </div>
+              ))}
+              {items.length > 20 ? (
+                <Text type="secondary">另有 {items.length - 20} 个账号未展开</Text>
+              ) : null}
+            </div>
+          </div>
+        ),
+        okText: `标记 ${preview.matched} 个可清理`,
+        cancelText: '取消',
+        onOk: async () => {
+          const applied = await apiFetch('/accounts/mark-unrecoverable-deleted', {
+            method: 'POST',
+            body: JSON.stringify({ ...body, dry_run: false }),
+          }) as { marked: number }
+          message.success(`已标记 ${applied.marked} 个账号，正在显示已删除列表`)
+          setSelectedRowKeys([])
+          setPage(1)
+          setFilterState((previous) => ({
+            ...previous,
+            activeName: null,
+            filters: { ...previous.filters, filterStatus: ['deleted'] },
+          }))
+        },
+      })
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '扫描不可恢复账号失败')
+    } finally {
+      setUnrecoverableLoading(false)
+    }
+  }
+
+  const handleDeleteUnrecoverable = async () => {
+    if (currentPlatform !== 'chatgpt') return
+    const selectedIds = Array.from(selectedRowKeys)
+      .map(Number)
+      .filter((value) => Number.isInteger(value) && value > 0)
+    const selected = selectedIds.length > 0
+    if (!selected && !filterCleanupStatus.some((value) => CLEANUP_DELETABLE_FILTERS.has(value))) {
+      message.warning('先在“能否删除”筛选里选择“可删除（全部）”，或直接勾选要删除的账号')
+      return
+    }
+
+    const body = {
+      account_ids: selectedIds,
+      all_filtered: !selected,
+      email: selected ? '' : search,
+      status: selected ? '' : joinFilterValues(filterStatus),
+      plus_status: selected ? '' : joinFilterValues(filterPlusStatus),
+      sms_verified: selected ? '' : joinFilterValues(filterSmsVerified),
+      two_factor_status: selected ? '' : joinFilterValues(filterTwoFactorStatus),
+      quality_status: selected ? '' : joinFilterValues(filterQualityStatus),
+      cleanup_status: selected ? '' : joinFilterValues(filterCleanupStatus),
+      dry_run: true,
+    }
+
+    setCleanupDeleteLoading(true)
+    try {
+      const preview = await apiFetch('/accounts/delete-unrecoverable', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as {
+        matched: number
+        items?: Array<{ id: number; email: string; reason?: string }>
+      }
+      if (!preview.matched) {
+        message.info('没有找到有明确证据的可删除账号')
+        return
+      }
+
+      const items = preview.items || []
+      Modal.confirm({
+        title: `确认永久删除 ${preview.matched} 个账号？`,
+        width: 640,
+        content: (
+          <div>
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="只删除 OpenAI 已停用，或邮箱失效且无 2FA、无法重登的账号"
+              description="删除后本地账号记录不可恢复；普通 401、超时、代理错误，以及未明确停用且有 TOTP 的账号不会进入本次删除。"
+            />
+            <div style={{ maxHeight: 240, overflow: 'auto', fontSize: 12 }}>
+              {items.slice(0, 20).map((item) => (
+                <div key={item.id} style={{ padding: '4px 0', borderBottom: '1px solid var(--border-color, #f0f0f0)' }}>
+                  <Text strong>{item.email || `#${item.id}`}</Text>
+                  <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                    {item.reason || '有明确的删除证据'}
+                  </div>
+                </div>
+              ))}
+              {items.length > 20 ? (
+                <Text type="secondary">另有 {items.length - 20} 个账号未展开</Text>
+              ) : null}
+            </div>
+          </div>
+        ),
+        okText: `永久删除 ${preview.matched} 个`,
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: async () => {
+          setCleanupDeleteLoading(true)
+          try {
+            const applied = await apiFetch('/accounts/delete-unrecoverable', {
+              method: 'POST',
+              body: JSON.stringify({ ...body, dry_run: false }),
+            }) as { deleted: number }
+            message.success(`已永久删除 ${applied.deleted} 个可清理账号`)
+            setSelectedRowKeys([])
+            await load()
+          } catch (error) {
+            message.error(error instanceof Error ? error.message : '批量清理失败')
+            throw error
+          } finally {
+            setCleanupDeleteLoading(false)
+          }
+        },
+      })
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '扫描可删除账号失败')
+    } finally {
+      setCleanupDeleteLoading(false)
+    }
+  }
+
+  const handleQualityMark = async (markStatus: string, accountIds?: number[]) => {
+    if (currentPlatform !== 'chatgpt') return
+    const explicitIds = (accountIds || [])
+      .map(Number)
+      .filter((value) => Number.isInteger(value) && value > 0)
+    const scopedBySelection = !accountIds && selectedRowKeys.length > 0
+    const selectedIds = accountIds
+      ? explicitIds
+      : scopedBySelection
+        ? Array.from(selectedRowKeys)
+          .map(Number)
+          .filter((value) => Number.isInteger(value) && value > 0)
+        : []
+
+    if (!accountIds && !scopedBySelection && total === 0) {
+      message.warning('当前没有可标记的账号')
+      return
+    }
+
+    const usingFilter = selectedIds.length === 0
+    const body: Record<string, unknown> = {
+      account_ids: selectedIds,
+      all_filtered: usingFilter,
+      mark_status: markStatus,
+      email: usingFilter ? search : '',
+      status: usingFilter ? joinFilterValues(filterStatus) : '',
+      plus_status: usingFilter ? joinFilterValues(filterPlusStatus) : '',
+      sms_verified: usingFilter ? joinFilterValues(filterSmsVerified) : '',
+      two_factor_status: usingFilter ? joinFilterValues(filterTwoFactorStatus) : '',
+      quality_status: usingFilter ? joinFilterValues(filterQualityStatus) : '',
+      cleanup_status: usingFilter ? joinFilterValues(filterCleanupStatus) : '',
+    }
+
+    setQualityMarkLoading(true)
+    try {
+      const result = await apiFetch('/accounts/quality-mark', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as { updated: number }
+      const actionLabel = markStatus === 'unmarked'
+        ? '已清除质量标记'
+        : `已标记为${QUALITY_MARK_LABELS[markStatus] || markStatus}`
+      message.success(`${actionLabel}：${result.updated} 个账号`)
+      setSelectedRowKeys([])
+      await load()
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '更新质量标记失败')
+    } finally {
+      setQualityMarkLoading(false)
+    }
+  }
+
+  const handleSmsVerificationMark = async (verified: boolean) => {
+    if (currentPlatform !== 'chatgpt') return
+    const selectedIds = selectedRowKeys
+      .map(Number)
+      .filter((value) => Number.isInteger(value) && value > 0)
+    const usingFilter = selectedIds.length === 0
+
+    if (usingFilter && total === 0) {
+      message.warning('当前没有可标记的账号')
+      return
+    }
+
+    const body: Record<string, unknown> = {
+      account_ids: selectedIds,
+      all_filtered: usingFilter,
+      verified,
+      email: usingFilter ? search : '',
+      status: usingFilter ? joinFilterValues(filterStatus) : '',
+      plus_status: usingFilter ? joinFilterValues(filterPlusStatus) : '',
+      sms_verified: usingFilter ? joinFilterValues(filterSmsVerified) : '',
+      two_factor_status: usingFilter ? joinFilterValues(filterTwoFactorStatus) : '',
+      quality_status: usingFilter ? joinFilterValues(filterQualityStatus) : '',
+      cleanup_status: usingFilter ? joinFilterValues(filterCleanupStatus) : '',
+    }
+
+    setSmsMarkLoading(true)
+    try {
+      const result = await apiFetch('/accounts/sms-verification-mark', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as { updated: number; unchanged?: number }
+      const actionLabel = verified ? '已标记为已接码' : '已清除接码记录'
+      const unchanged = Number(result.unchanged || 0)
+      message.success(
+        `${actionLabel}：${result.updated} 个账号${unchanged > 0 ? `（${unchanged} 个无需变更）` : ''}`,
+      )
+      setSelectedRowKeys([])
+      await load()
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '更新接码记录失败')
+    } finally {
+      setSmsMarkLoading(false)
+    }
+  }
+
   const handleAdd = async () => {
     const values = await addForm.validateFields()
     await apiFetch('/accounts', {
@@ -956,14 +1843,45 @@ export default function Accounts() {
     if (!importText.trim()) return
     setImportLoading(true)
     try {
-      const lines = importText.trim().split('\n').filter(Boolean)
+      // 空行交给后端跳过，保留原始行号，错误提示才能和粘贴内容对得上。
+      const lines = importText.split('\n')
       const res = await apiFetch('/accounts/import', {
         method: 'POST',
         body: JSON.stringify({ platform: currentPlatform, lines }),
-      })
-      message.success(`导入成功 ${res.created} 个`)
-      setImportModalOpen(false)
-      setImportText('')
+      }) as {
+        created: number
+        failed?: number
+        errors?: { line: number; message: string }[]
+        skipped?: { line: number; email: string; message: string }[]
+      }
+      const created = Number(res.created || 0)
+      const skipped = res.skipped?.length || 0
+      const failed = Number(res.failed || 0)
+      const summary = `新增 ${created} 个，跳过 ${skipped} 个，失败 ${failed} 个`
+      if (created > 0) {
+        message.success(`导入完成：${summary}`)
+        setImportModalOpen(false)
+        setImportText('')
+      } else {
+        message.warning(`未导入账号：${summary}`)
+      }
+      const errors = res.errors || []
+      const skippedItems = res.skipped || []
+      const details = [
+        ...errors.slice(0, 20).map((item) => `第 ${item.line} 行：${item.message}`),
+        ...skippedItems.slice(0, 20).map((item) => `第 ${item.line} 行 ${item.email}：${item.message}`),
+      ]
+      if (details.length > 0) {
+        Modal.info({
+          title: '导入明细',
+          content: (
+            <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
+              {details.join('\n')}
+              {errors.length > 20 || skippedItems.length > 20 ? '\n（仅显示前 20 条错误和 20 条跳过记录）' : ''}
+            </pre>
+          ),
+        })
+      }
       load()
     } catch (e: any) {
       message.error(`导入失败: ${e.message}`)
@@ -1102,6 +2020,230 @@ export default function Accounts() {
     })
   }
 
+  const openTeamInviteList = async (accountIds = selectedRowKeys.map(Number)) => {
+    setTeamInviteLoading(true)
+    try {
+      const result: { emails: string[] } = await apiFetch('/accounts/team-invite-emails', {
+        method: 'POST',
+        body: JSON.stringify({ account_ids: accountIds }),
+      })
+      setTeamInviteEmails(result.emails)
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '获取邀请邮箱失败')
+    } finally {
+      setTeamInviteLoading(false)
+    }
+  }
+
+  const syncTeamInviteWorkspace = async (
+    workspace: TeamWorkspaceSummary,
+    options: { silent?: boolean } = {},
+  ) => {
+    const requestId = ++teamInviteRequestRef.current
+    setTeamInviteSnapshotError('')
+    setTeamInviteSnapshotLoading(true)
+    try {
+      const result = await apiFetch(
+        `/team/workspaces/${workspace.owner_account_id}/sync?workspace_id=${encodeURIComponent(workspace.workspace_id)}`,
+        { method: 'POST' },
+      ) as TeamWorkspaceSnapshot
+      if (requestId !== teamInviteRequestRef.current) return
+      setTeamInviteSnapshot(result)
+      setTeamInviteWorkspaces((current) => current.map((item) => (
+        item.workspace_id === workspace.workspace_id
+          ? {
+              ...item,
+              member_count: result.counts.members,
+              pending_count: result.counts.pending_invites,
+              capacity: result.capacity,
+              checked_at: result.checked_at,
+            }
+          : item
+      )))
+      const occupiedIds = new Set(
+        [...result.members, ...result.invites]
+          .map((item) => Number(item.local_account?.account_id || 0))
+          .filter((value) => value > 0),
+      )
+      setTeamInviteInviteeIds((current) => current.filter(
+        (value) => value !== result.owner.account_id && !occupiedIds.has(value),
+      ))
+      if (!options.silent) {
+        if (result.capacity?.status === 'known') {
+          message.success('已同步团队人数、邀请和席位')
+        } else {
+          message.warning('成员已同步，但席位数量暂时不可用')
+        }
+      }
+    } catch (error) {
+      if (requestId !== teamInviteRequestRef.current) return
+      const detail = error instanceof Error ? error.message : 'Team 同步失败'
+      setTeamInviteSnapshotError(detail)
+      if (!options.silent) message.error(detail)
+    } finally {
+      if (requestId === teamInviteRequestRef.current) {
+        setTeamInviteSnapshotLoading(false)
+      }
+    }
+  }
+
+  const selectTeamInviteWorkspace = (workspaceId: string) => {
+    const workspace = teamInviteWorkspaces.find(
+      (item) => item.workspace_id === workspaceId,
+    )
+    setTeamInviteWorkspaceId(workspaceId)
+    setTeamInviteSnapshot(null)
+    setTeamInviteSnapshotError('')
+    if (workspace) void syncTeamInviteWorkspace(workspace)
+  }
+
+  const openTeamInviteModal = async () => {
+    const requestId = ++teamInviteOverviewRequestRef.current
+    setTeamInviteModalOpen(true)
+    setTeamInviteTaskId(null)
+    setTeamInviteSnapshot(null)
+    setTeamInviteSnapshotError('')
+    setTeamInviteInviteeIds(
+      selectedRowKeys
+        .map(Number)
+        .filter((value) => Number.isInteger(value) && value > 0),
+    )
+    setTeamInviteCandidatesLoading(true)
+    try {
+      const result = await apiFetch('/team/workspaces') as TeamWorkspaceOverview
+      if (requestId !== teamInviteOverviewRequestRef.current) return
+      const workspaces = result.workspaces || []
+      const candidates = result.candidates || []
+      const selectedIds = new Set(selectedRowKeys.map(Number))
+      const preferredCandidate = candidates.find((item) => (
+        selectedIds.has(Number(item.account_id))
+        && Boolean(item.workspace_id)
+      ))
+      const preferredWorkspace = workspaces.find(
+        (item) => item.workspace_id === preferredCandidate?.workspace_id,
+      ) || workspaces.find(
+        (item) => selectedIds.has(Number(item.owner_account_id)),
+      ) || workspaces[0]
+      const eligibleIds = new Set(
+        candidates
+          .filter((item) => item.sms_verified)
+          .map((item) => Number(item.account_id)),
+      )
+      setTeamInviteWorkspaces(workspaces)
+      setTeamInviteCandidates(candidates)
+      setTeamInviteInviteeIds((current) => current.filter(
+        (value) => eligibleIds.has(value),
+      ))
+      setTeamInviteWorkspaceId(preferredWorkspace?.workspace_id)
+      if (preferredWorkspace) {
+        void syncTeamInviteWorkspace(preferredWorkspace)
+      } else {
+        message.warning('没有识别到 Team 工作区，请先在 Team 页面同步工作区')
+      }
+    } catch (error) {
+      if (requestId !== teamInviteOverviewRequestRef.current) return
+      message.error(error instanceof Error ? error.message : '加载 Team 工作区失败')
+    } finally {
+      if (requestId === teamInviteOverviewRequestRef.current) {
+        setTeamInviteCandidatesLoading(false)
+      }
+    }
+  }
+
+  const closeTeamInviteModal = () => {
+    teamInviteOverviewRequestRef.current += 1
+    teamInviteRequestRef.current += 1
+    setTeamInviteModalOpen(false)
+    setTeamInviteTaskId(null)
+    setTeamInviteSnapshot(null)
+    setTeamInviteSnapshotLoading(false)
+    setTeamInviteSnapshotError('')
+  }
+
+  const startTeamInviteTask = async () => {
+    const selectedWorkspace = teamInviteWorkspaces.find(
+      (item) => item.workspace_id === teamInviteWorkspaceId,
+    )
+    const adminAccountId = Number(
+      teamInviteSnapshot?.owner.account_id
+      || selectedWorkspace?.owner_account_id
+      || 0,
+    )
+    const workspaceId = (
+      teamInviteSnapshot?.workspace.workspace_id
+      || selectedWorkspace?.workspace_id
+      || ''
+    )
+    const role = (
+      teamInviteSnapshot?.owner.role
+      || teamInviteSnapshot?.workspace.role
+      || selectedWorkspace?.role
+      || ''
+    )
+    const memberIds = teamInviteInviteeIds
+      .map(Number)
+      .filter((value) => (
+        Number.isInteger(value) && value > 0 && value !== adminAccountId
+      ))
+    if (!workspaceId || !adminAccountId) {
+      message.warning('请先选择 Team')
+      return
+    }
+    if (!teamRoleCanInvite(role)) {
+      message.error('当前 Team 管理员没有邀请权限，请先重新同步工作区')
+      return
+    }
+    if (memberIds.length === 0) {
+      message.warning('至少选择一个待邀请成员')
+      return
+    }
+
+    setTeamInviteStarting(true)
+    try {
+      const result = await apiFetch('/tasks/team-invite', {
+        method: 'POST',
+        body: JSON.stringify({
+          admin_account_id: adminAccountId,
+          workspace_id: workspaceId,
+          account_ids: memberIds,
+          seat_type: teamInviteSeatType,
+          accept_attempts: 3,
+          accept_delay_seconds: 2,
+        }),
+      }) as { task_id: string }
+      setTeamInviteTaskId(result.task_id)
+      message.success(
+        `已开始为 ${memberIds.length} 个账号加入 ${teamInviteSnapshot?.workspace.workspace_name || selectedWorkspace?.workspace_name || 'Team'}`,
+      )
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '协议邀请入 Team 启动失败')
+    } finally {
+      setTeamInviteStarting(false)
+    }
+  }
+
+  const fetchLatestEmailCode = async () => {
+    if (!currentAccount?.id) return
+    setEmailCodeLoading(true)
+    setLatestEmailCode(null)
+    try {
+      const result = await apiFetch(`/accounts/${currentAccount.id}/email-code`, {
+        method: 'POST',
+      }) as {
+        code: string
+        email: string
+        provider?: string
+        checked_at?: string
+      }
+      setLatestEmailCode(result)
+      message.success('已读取邮箱中的最新验证码')
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '查询邮箱验证码失败')
+    } finally {
+      setEmailCodeLoading(false)
+    }
+  }
+
   const handleBatchStatusSync = async (kind: 'probe' | 'remote' | 'plus', scope: 'selected' | 'all') => {
     if (currentPlatform !== 'chatgpt') return
 
@@ -1130,9 +2272,12 @@ export default function Accounts() {
     } else {
       body.all_filtered = true
       if (search) body.email = search
-      if (filterStatus) body.status = filterStatus
-      if (filterPlusStatus) body.plus_status = filterPlusStatus
-      if (filterSmsVerified) body.sms_verified = filterSmsVerified
+      if (filterStatus.length) body.status = joinFilterValues(filterStatus)
+      if (filterPlusStatus.length) body.plus_status = joinFilterValues(filterPlusStatus)
+      if (filterSmsVerified.length) body.sms_verified = joinFilterValues(filterSmsVerified)
+      if (filterTwoFactorStatus.length) body.two_factor_status = joinFilterValues(filterTwoFactorStatus)
+      if (filterQualityStatus.length) body.quality_status = joinFilterValues(filterQualityStatus)
+      if (filterCleanupStatus.length) body.cleanup_status = joinFilterValues(filterCleanupStatus)
     }
 
     setStatusSyncLoading(loadingKey)
@@ -1186,9 +2331,12 @@ export default function Accounts() {
     } else {
       body.all_filtered = true
       if (search) body.email = search
-      if (filterStatus) body.status = filterStatus
-      if (filterPlusStatus) body.plus_status = filterPlusStatus
-      if (filterSmsVerified) body.sms_verified = filterSmsVerified
+      if (filterStatus.length) body.status = joinFilterValues(filterStatus)
+      if (filterPlusStatus.length) body.plus_status = joinFilterValues(filterPlusStatus)
+      if (filterSmsVerified.length) body.sms_verified = joinFilterValues(filterSmsVerified)
+      if (filterTwoFactorStatus.length) body.two_factor_status = joinFilterValues(filterTwoFactorStatus)
+      if (filterQualityStatus.length) body.quality_status = joinFilterValues(filterQualityStatus)
+      if (filterCleanupStatus.length) body.cleanup_status = joinFilterValues(filterCleanupStatus)
     }
 
     setBatchUploadLoading(`${actionId}_${scope}`)
@@ -1219,6 +2367,7 @@ export default function Accounts() {
   }
 
   const missingRtCount = accounts.filter((item) => !getRefreshToken(item)).length
+  const missing2faCount = accounts.filter((item) => item.twoFactorState === 'unbound').length
 
   const handleBackfillRt = async () => {
     const values = await backfillRtForm.validateFields()
@@ -1238,9 +2387,12 @@ export default function Accounts() {
     } else {
       body.all_filtered = true
       if (search) body.email = search
-      if (filterStatus) body.status = filterStatus
-      if (filterPlusStatus) body.plus_status = filterPlusStatus
-      if (filterSmsVerified) body.sms_verified = filterSmsVerified
+      if (filterStatus.length) body.status = joinFilterValues(filterStatus)
+      if (filterPlusStatus.length) body.plus_status = joinFilterValues(filterPlusStatus)
+      if (filterSmsVerified.length) body.sms_verified = joinFilterValues(filterSmsVerified)
+      if (filterTwoFactorStatus.length) body.two_factor_status = joinFilterValues(filterTwoFactorStatus)
+      if (filterQualityStatus.length) body.quality_status = joinFilterValues(filterQualityStatus)
+      if (filterCleanupStatus.length) body.cleanup_status = joinFilterValues(filterCleanupStatus)
     }
 
     setBackfillRtLoading(true)
@@ -1264,34 +2416,226 @@ export default function Accounts() {
     backfillRtForm.resetFields()
   }
 
+  const handleCcfpCheck = async () => {
+    const values = await ccfpForm.validateFields()
+    const selectedIds = Array.from(selectedRowKeys)
+      .map((value) => Number(value))
+      .filter((value) => Number.isInteger(value) && value > 0)
+    const body: Record<string, unknown> = {
+      model: String(values.model || '').trim(),
+      level: values.level || 'quick',
+      concurrency: Number(values.concurrency) || 1,
+      delay_seconds: Number(values.delay_seconds) || 0,
+      auto_mark_questionable: values.auto_mark_questionable === true,
+    }
+    if (selectedIds.length > 0) {
+      body.account_ids = selectedIds
+    } else {
+      body.all_filtered = true
+      if (search) body.email = search
+      if (filterStatus.length) body.status = joinFilterValues(filterStatus)
+      if (filterPlusStatus.length) body.plus_status = joinFilterValues(filterPlusStatus)
+      if (filterSmsVerified.length) body.sms_verified = joinFilterValues(filterSmsVerified)
+      if (filterTwoFactorStatus.length) body.two_factor_status = joinFilterValues(filterTwoFactorStatus)
+      if (filterQualityStatus.length) body.quality_status = joinFilterValues(filterQualityStatus)
+      if (filterCleanupStatus.length) body.cleanup_status = joinFilterValues(filterCleanupStatus)
+    }
+
+    setCcfpLoading(true)
+    try {
+      const result = await apiFetch('/tasks/ccfp-check', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as { task_id: string; total: number }
+      setCcfpTaskId(result.task_id)
+      message.success(`已开始检测 ${result.total} 个账号`)
+    } catch (error) {
+      message.error(`CCFP 检测启动失败: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setCcfpLoading(false)
+    }
+  }
+
+  const closeCcfpModal = () => {
+    setCcfpModalOpen(false)
+    setCcfpTaskId(null)
+    setCcfpLoading(false)
+    ccfpForm.resetFields()
+  }
+
+  const handleBind2fa = async () => {
+    const selectedIds = Array.from(selectedRowKeys)
+      .map((value) => Number(value))
+      .filter((value) => Number.isInteger(value) && value > 0)
+    if (selectedIds.length === 0) {
+      message.warning('请先勾选要绑定 2FA 的账号')
+      return
+    }
+
+    const values = await bind2faForm.validateFields()
+    setBind2faLoading(true)
+    try {
+      const result = await apiFetch('/tasks/bind-2fa', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_ids: selectedIds,
+          only_missing_2fa: true,
+          allow_login: values.allow_login !== false,
+          concurrency: Number(values.concurrency) || 1,
+          delay_seconds: Number(values.delay_seconds) || 0,
+        }),
+      }) as { task_id: string; total: number }
+      setBind2faTaskId(result.task_id)
+      message.success(`已开始为 ${result.total} 个未绑定账号绑定 2FA`)
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '批量绑定 2FA 启动失败')
+    } finally {
+      setBind2faLoading(false)
+    }
+  }
+
+  const closeBind2faModal = () => {
+    setBind2faModalOpen(false)
+    setBind2faTaskId(null)
+    bind2faForm.resetFields()
+  }
+
+  const openRotate2faModal = () => {
+    const selectedIds = new Set(
+      selectedRowKeys
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value > 0),
+    )
+    const selectedAccounts = accounts.filter((account) => selectedIds.has(Number(account.id)))
+    if (selectedAccounts.length !== selectedIds.size) {
+      message.warning('所选账号中包含非当前页记录，请在本页重新勾选后再换绑 2FA')
+      return
+    }
+
+    const eligibleAccounts = selectedAccounts.filter((account) => Boolean(account.totpSecret))
+    if (eligibleAccounts.length === 0) {
+      message.warning('所选账号都没有已保存的旧 TOTP 密钥，无法换绑')
+      return
+    }
+
+    setRotate2faAccountIds(eligibleAccounts.map((account) => Number(account.id)))
+    setRotate2faIgnoredCount(selectedAccounts.length - eligibleAccounts.length)
+    setRotate2faTaskId(null)
+    setRotate2faModalOpen(true)
+  }
+
+  const handleRotate2fa = async () => {
+    if (rotate2faAccountIds.length === 0) {
+      message.warning('没有可换绑的账号')
+      return
+    }
+    const values = await rotate2faForm.validateFields()
+    setRotate2faLoading(true)
+    try {
+      const result = await apiFetch('/tasks/bind-2fa', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_ids: rotate2faAccountIds,
+          replace_existing: true,
+          only_missing_2fa: false,
+          allow_login: values.allow_login !== false,
+          concurrency: Number(values.concurrency) || 1,
+          delay_seconds: Number(values.delay_seconds) || 0,
+        }),
+      }) as { task_id: string; total: number }
+      setRotate2faTaskId(result.task_id)
+      message.success(`已开始为 ${result.total} 个账号换绑 2FA`)
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '批量换绑 2FA 启动失败')
+    } finally {
+      setRotate2faLoading(false)
+    }
+  }
+
+  const closeRotate2faModal = () => {
+    setRotate2faModalOpen(false)
+    setRotate2faTaskId(null)
+    setRotate2faAccountIds([])
+    setRotate2faIgnoredCount(0)
+    rotate2faForm.resetFields()
+  }
+
+  const handleChatGPTLogin = async () => {
+    const values = await loginForm.validateFields()
+    const scope = selectedRowKeys.length > 0 ? 'selected' : 'all'
+    const body: Record<string, unknown> = {
+      only_missing_login: values.only_missing_login !== false,
+      concurrency: Number(values.concurrency) || 1,
+      delay_seconds: Number(values.delay_seconds) || 0,
+    }
+    if (scope === 'selected') {
+      body.account_ids = Array.from(selectedRowKeys)
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value > 0)
+    } else {
+      body.all_filtered = true
+      if (search) body.email = search
+      if (filterStatus.length) body.status = joinFilterValues(filterStatus)
+      if (filterPlusStatus.length) body.plus_status = joinFilterValues(filterPlusStatus)
+      if (filterSmsVerified.length) body.sms_verified = joinFilterValues(filterSmsVerified)
+      if (filterTwoFactorStatus.length) body.two_factor_status = joinFilterValues(filterTwoFactorStatus)
+      if (filterQualityStatus.length) body.quality_status = joinFilterValues(filterQualityStatus)
+      if (filterCleanupStatus.length) body.cleanup_status = joinFilterValues(filterCleanupStatus)
+    }
+
+    setLoginLoading(true)
+    try {
+      const result = await apiFetch('/tasks/chatgpt-login', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }) as { task_id: string; total: number }
+      setLoginTaskId(result.task_id)
+      message.success(`已开始登录 ${result.total} 个账号`)
+    } catch (e) {
+      message.error(`登录任务启动失败: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoginLoading(false)
+    }
+  }
+
+  const closeLoginModal = () => {
+    setLoginModalOpen(false)
+    setLoginTaskId(null)
+    loginForm.resetFields()
+  }
+
   const getStatusSyncScope = (): 'selected' | 'all' => (selectedRowKeys.length > 0 ? 'selected' : 'all')
 
   const getBatchUploadScope = (): 'selected' | 'all' => (selectedRowKeys.length > 0 ? 'selected' : 'all')
 
   const isChatgptPlatform = currentPlatform === 'chatgpt'
+  const selectedRotatableCount = accounts.filter((account) =>
+    selectedRowKeys.some((value) => Number(value) === Number(account.id))
+    && Boolean(account.totpSecret),
+  ).length
   const hasUploadCpaAction = platformActions.some((item) => item?.id === 'upload_cpa')
   const batchUploadActions = BATCH_UPLOAD_ACTIONS.filter((action) =>
     platformActions.some((item) => item?.id === action.id),
   )
   const monospaceStyle: React.CSSProperties = {
     fontFamily: 'SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    fontSize: 12,
+    fontSize: 11,
   }
   const secondaryTextStyle: React.CSSProperties = {
-    fontSize: 12,
+    fontSize: 11,
     color: token.colorTextSecondary,
   }
   const cellStackStyle: React.CSSProperties = {
     display: 'flex',
     flexDirection: 'column',
-    gap: 6,
+    gap: 3,
     minWidth: 0,
   }
   // 复制按钮紧跟在截断后的密文右边，别被超长 token 顶到列的最右侧。
   const secretCellStyle: React.CSSProperties = {
     display: 'flex',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
     minWidth: 0,
   }
   const secretPreviewStyle: React.CSSProperties = {
@@ -1304,19 +2648,13 @@ export default function Accounts() {
     textOverflow: 'ellipsis',
     opacity: 0.9,
   }
-  const compactPanelStyle: React.CSSProperties = {
-    padding: '8px 10px',
-    borderRadius: token.borderRadiusLG,
-    border: `1px solid ${token.colorBorder}`,
-    background: token.colorFillAlter,
-  }
-
   const columns: any[] = [
     {
       title: '邮箱',
       dataIndex: 'email',
       key: 'email',
-      width: 260,
+      width: 250,
+      fixed: 'left',
       render: (text: string, record: any) => (
         <div style={cellStackStyle}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -1328,10 +2666,12 @@ export default function Accounts() {
             </Text>
             <Button type="text" size="small" icon={<CopyOutlined />} onClick={() => copyText(text)} />
           </div>
-          <Text type="secondary" style={secondaryTextStyle} ellipsis={{ tooltip: record.user_id || `账号 #${record.id}` }}>
-            {record.user_id ? `UID: ${record.user_id}` : `账号 #${record.id}`}
-          </Text>
-          {record.webPoolOnly ? <Tag color="cyan">Web 注册来源</Tag> : null}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+            <Text type="secondary" style={secondaryTextStyle} ellipsis={{ tooltip: record.user_id || `账号 #${record.id}` }}>
+              {record.user_id ? `UID: ${record.user_id}` : `账号 #${record.id}`}
+            </Text>
+            {record.webPoolOnly ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>Web 注册来源</Tag> : null}
+          </div>
         </div>
       ),
     },
@@ -1371,7 +2711,17 @@ export default function Accounts() {
       dataIndex: 'status',
       key: 'status',
       width: 110,
-      render: (status: string) => <Tag color={STATUS_COLORS[status] || 'default'}>{status}</Tag>,
+      render: (status: string, record: any) => {
+        const displayStatus =
+          status === 'invalid' && ['openai_deleted', 'marked'].includes(record.cleanupStatus)
+            ? 'deleted'
+            : status
+        return (
+          <Tag color={STATUS_COLORS[displayStatus] || 'default'} title={status}>
+            {STATUS_LABELS[displayStatus] || displayStatus}
+          </Tag>
+        )
+      },
     },
     {
       title: '接码记录',
@@ -1379,12 +2729,92 @@ export default function Accounts() {
       width: 130,
       render: (_: unknown, record: { smsVerification?: SmsVerification }) => {
         const meta = smsVerificationMeta(record.smsVerification)
-        return <Tag color={meta.color}>{meta.label}</Tag>
+        return <Tag color={meta.color} title={meta.title}>{meta.label}</Tag>
       },
     },
   ]
 
   if (isChatgptPlatform) {
+    const statusColumnIndex = columns.findIndex((column) => column.key === 'status')
+    columns.splice(statusColumnIndex + 1, 0, {
+      title: '能否删除',
+      key: 'cleanup_status',
+      width: 132,
+      render: (_: unknown, record: any) => {
+        const meta = cleanupStatusMeta(record.cleanupStatus)
+        return (
+          <Tag
+            color={meta.color}
+            style={{ marginInlineEnd: 0 }}
+            title={record.cleanupReason || '没有足够的登录或探测记录'}
+          >
+            {meta.label}
+          </Tag>
+        )
+      },
+    })
+    columns.splice(1, 0, {
+      title: '套餐 / Plus / Team',
+      key: 'plus_check',
+      width: 190,
+      fixed: 'left',
+      render: (_: unknown, record: PlanRecord) => {
+        const check = record.plusCheck || {}
+        const meta = accountPlanMeta(record)
+        const team = record.chatgptTeam || {}
+        const checkedAt = formatSyncTime(team.checked_at || check.checked_at)
+        const workspace = String(team.workspace_name || check.workspace_name || check.workspace_account_id || '').trim()
+        const detail = [workspace, checkedAt].filter(Boolean).join(' · ')
+        const planSummary = [meta.label, detail].filter(Boolean).join(' · ')
+        return (
+          <div
+            title={planSummary}
+            style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}
+          >
+            <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
+            {detail ? (
+              <Text
+                type="secondary"
+                ellipsis={{ tooltip: planSummary }}
+                style={{ ...secondaryTextStyle, flex: 1, minWidth: 0 }}
+              >
+                {detail}
+              </Text>
+            ) : null}
+          </div>
+        )
+      },
+    })
+    columns.splice(2, 0, {
+      title: '质量',
+      key: 'quality_mark',
+      width: 108,
+      fixed: 'left',
+      render: (_: unknown, record: any) => {
+        const meta = qualityMarkMeta(record.qualityStatus)
+        return (
+          <Dropdown
+            trigger={['click']}
+            menu={{
+              items: QUALITY_MARK_ACTIONS,
+              onClick: ({ key }) => handleQualityMark(key, [Number(record.id)]),
+            }}
+          >
+            <Tag
+              color={meta.color}
+              style={{ cursor: 'pointer', marginInlineEnd: 0 }}
+              title={
+                record.ccfpCheck && record.ccfpCheck.score != null
+                  ? `点击标记降智 / 限流状态 · CCFP ${record.ccfpCheck.verdict || ''} ${record.ccfpCheck.score}/100`
+                  : '点击标记降智 / 限流状态'
+              }
+            >
+              {meta.label}
+            </Tag>
+          </Dropdown>
+        )
+      },
+    })
     columns.push(
       {
         title: 'RT 测活',
@@ -1393,7 +2823,7 @@ export default function Accounts() {
         render: (_: unknown, record: { chatgptLocal?: AccountProbe; extra_json?: string }) => {
           const meta = rtProbeMeta(record.chatgptLocal, Boolean(getRefreshToken(record)))
           const probeMessage = record.chatgptLocal?.codex?.message || record.chatgptLocal?.auth?.message
-          return <Tag color={meta.color} title={probeMessage}>{meta.label}</Tag>
+          return <Tag color={meta.color} title={meta.title || probeMessage}>{meta.label}</Tag>
         },
       },
       {
@@ -1402,40 +2832,63 @@ export default function Accounts() {
         width: 320,
         render: (_: any, record: any) => {
           const auth = record.chatgptLocal?.auth || {}
-          const subscription = record.chatgptLocal?.subscription || {}
           const codex = record.chatgptLocal?.codex || {}
           const cpaSync = record.cpaSync || {}
           const sub2apiSync = record.sub2apiSync || {}
           const authMeta = authStateMeta(auth.state)
-          const planTag = planMeta(subscription.plan)
           const codexMeta = codexStateMeta(codex.state)
           const cpaMeta = uploadSyncMeta(cpaSync)
           const sub2apiMeta = uploadSyncMeta(sub2apiSync)
           const smsMeta = smsVerificationMeta(record.smsVerification)
           const hasRefreshToken = Boolean(getRefreshToken(record))
+          const rotation = record.twoFactorRotation || {}
+          const rotationStatus = String(rotation.status || '')
+          const candidateSecret = String(rotation.candidate_secret || '')
+          const twoFactorLabel = record.twoFactorBound
+            ? '2FA 已绑'
+            : record.totpSecret
+              ? '2FA 未确认'
+              : '2FA 未绑'
+          const statusSummary = [
+            record.webPoolOnly ? 'Web 注册来源' : '',
+            authMeta.label,
+            `Codex ${codexMeta.label}`,
+            hasRefreshToken ? '有 RT' : '无 RT',
+            smsMeta.label,
+            `CPA ${cpaMeta.label}`,
+            `Sub2API ${sub2apiMeta.label}`,
+            twoFactorLabel,
+            rotationStatus === 'completed' ? '2FA 已换绑' : '',
+            rotationStatus === 'pending_activation' ? '2FA 换绑待确认' : '',
+            rotationStatus === 'failed_before_activation' ? '2FA 换绑失败' : '',
+          ].filter(Boolean).join(' · ')
 
           return (
-            <div style={{ ...cellStackStyle, ...compactPanelStyle }}>
-              {record.webPoolOnly ? <WebPoolSyncSummary sync={record.webPoolSync} /> : null}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+                maxHeight: 38,
+                overflow: 'hidden',
+              }}
+              title={statusSummary}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                {record.webPoolOnly ? <WebPoolSyncSummary sync={record.webPoolSync} compact /> : null}
                 <Tag color={authMeta.color}>{authMeta.label}</Tag>
-                <Tag color={planTag.color}>{planTag.label}</Tag>
                 <Tag color={codexMeta.color}>Codex {codexMeta.label}</Tag>
+                {record.webPoolOnly ? <Tag>{hasRefreshToken ? '有 RT' : '无 RT'}</Tag> : null}
               </div>
-              {record.webPoolOnly ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  <Tag>{hasRefreshToken ? '有 RT' : '无 RT'}</Tag>
-                  <Tag color={smsMeta.color}>{smsMeta.label}</Tag>
-                </div>
-              ) : null}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                {record.webPoolOnly ? <Tag color={smsMeta.color}>{smsMeta.label}</Tag> : null}
                 <Tag color={cpaMeta.color} title={uploadSyncTitle('CPA', cpaSync)}>
                   CPA {cpaMeta.label}
                 </Tag>
                 <Tag color={sub2apiMeta.color} title={uploadSyncTitle('Sub2API', sub2apiSync)}>
                   Sub2API {sub2apiMeta.label}
                 </Tag>
-                {record.totpSecret ? (
+                {record.twoFactorBound && record.totpSecret ? (
                   <Tag
                     color="purple"
                     title="点击复制 TOTP 密钥，可直接导入验证器"
@@ -1447,30 +2900,33 @@ export default function Accounts() {
                       <CopyOutlined />
                     </Space>
                   </Tag>
+                ) : record.twoFactorBound ? (
+                  <Tag color="purple">2FA 已绑</Tag>
+                ) : record.totpSecret ? (
+                  <Tag color="orange" title="已保存 TOTP 密钥，启用状态未确认">2FA 未确认</Tag>
+                ) : (
+                  <Tag color="default">2FA 未绑</Tag>
+                )}
+                {rotationStatus === 'completed' ? (
+                  <Tag color="success">2FA 已换绑</Tag>
+                ) : null}
+                {rotationStatus === 'pending_activation' && candidateSecret ? (
+                  <Tag
+                    color="warning"
+                    title="点击复制候选新密钥；激活结果需要用 ChatGPT 登录核验"
+                    style={{ cursor: 'pointer', marginInlineEnd: 0 }}
+                    onClick={() => copySecret('候选 2FA 密钥', candidateSecret)}
+                  >
+                    <Space size={4}>
+                      2FA 换绑待确认
+                      <CopyOutlined />
+                    </Space>
+                  </Tag>
+                ) : null}
+                {rotationStatus === 'failed_before_activation' ? (
+                  <Tag color="error" title={String(rotation.message || '')}>2FA 换绑失败</Tag>
                 ) : null}
               </div>
-            </div>
-          )
-        },
-      },
-      {
-        title: 'Plus 试用',
-        key: 'plus_check',
-        width: 140,
-        render: (_: unknown, record: { plusCheck?: PlusCheck }) => {
-          const check = record.plusCheck || {}
-          const meta = plusTrialMeta(check.status)
-          const checkedAt = formatSyncTime(check.checked_at)
-          return (
-            <div style={{ ...cellStackStyle, ...compactPanelStyle }}>
-              <Tag color={meta.color} title={check.message || ''}>
-                {meta.label}
-              </Tag>
-              {checkedAt && (
-                <Text type="secondary" style={secondaryTextStyle} ellipsis={{ tooltip: checkedAt }}>
-                  {checkedAt}
-                </Text>
-              )}
             </div>
           )
         },
@@ -1538,7 +2994,7 @@ export default function Accounts() {
     {
       title: '操作',
       key: 'action',
-      width: 150,
+      width: 120,
       fixed: isChatgptPlatform ? 'right' : undefined,
       render: (_: any, record: any) => (
         <Space size={4} wrap>
@@ -1597,73 +3053,78 @@ export default function Accounts() {
     disabled: batchUploadCount === 0 || batchUploadLoading !== '',
   }))
 
+  const teamInviteSelectedWorkspace = teamInviteWorkspaces.find(
+    (item) => item.workspace_id === teamInviteWorkspaceId,
+  )
+  const teamInviteCapacity = (
+    teamInviteSnapshot?.capacity
+    || teamInviteSelectedWorkspace?.capacity
+  )
+  const teamInviteCapacityState = teamCapacityMeta(teamInviteCapacity)
+  const teamInviteMemberCount = (
+    teamInviteSnapshot?.counts.members
+    ?? teamInviteSelectedWorkspace?.member_count
+  )
+  const teamInvitePendingCount = (
+    teamInviteSnapshot?.counts.pending_invites
+    ?? teamInviteSelectedWorkspace?.pending_count
+  )
+  const teamInviteOwnerRole = (
+    teamInviteSnapshot?.owner.role
+    || teamInviteSnapshot?.workspace.role
+    || teamInviteSelectedWorkspace?.role
+    || ''
+  )
+  const teamInviteCanStart = Boolean(
+    teamInviteSelectedWorkspace?.workspace_id
+    && teamRoleCanInvite(teamInviteOwnerRole)
+    && teamInviteInviteeIds.length > 0,
+  )
+
   return (
-    <div className="admin-page admin-list-page">
-      <AdminPageHeader title={`${currentPlatform === 'chatgpt' ? 'ChatGPT' : currentPlatform} 账号`} kicker="ACCOUNTS"
-        description="按账号来源、当前能力与同步状态统一管理。"
-        extra={<><Text type="secondary">共 {total} 个账号</Text><Button icon={<ReloadOutlined spin={loading} />} onClick={load} aria-label="刷新账号" /></>} />
-      <Card className="admin-panel admin-list-controls">
+    <div className="admin-page admin-list-page accounts-compact-page">
+      <Card className="admin-panel admin-list-controls accounts-controls">
       <div className="admin-compact-toolbar">
-        <div className="admin-filter-group">
+        <div className="admin-filter-group accounts-filter-bar">
           <Input.Search
             placeholder="搜索邮箱..."
             allowClear
             onSearch={(v) => { setPage(1); setSearch(v) }}
-            style={{ width: 200 }}
+            style={{ width: 220 }}
           />
-          <Select
-            placeholder="状态筛选"
-            allowClear
-            style={{ width: 120 }}
-            onChange={(v) => { setPage(1); setFilterStatus(v) }}
-            options={[
-              { value: 'registered', label: '已注册' },
-              { value: 'trial', label: '试用中' },
-              { value: 'subscribed', label: '已订阅' },
-              { value: 'expired', label: '已过期' },
-              { value: 'invalid', label: '已失效' },
-              { value: 'deleted', label: '已删除/停用' },
-            ]}
-          />
-          {currentPlatform === 'chatgpt' && (
-            <Select
-              placeholder="Plus 试用"
-              allowClear
-              style={{ width: 150 }}
-              onChange={(v) => { setPage(1); setFilterPlusStatus(v || '') }}
-              options={PLUS_TRIAL_FILTERS}
-            />
-          )}
-          <Select
-            placeholder="接码记录筛选"
-            allowClear
-            style={{ width: 130 }}
-            onChange={(v) => { setPage(1); setFilterSmsVerified(v || '') }}
-            options={[
-              { value: 'true', label: '已接过码' },
-              { value: 'false', label: '无接码记录' },
-            ]}
-          />
-          <Button icon={<FilterOutlined />} type={dateFiltersOpen || createdAtStart || createdAtEnd ? 'primary' : 'default'} onClick={() => setDateFiltersOpen(!dateFiltersOpen)}>时间筛选</Button>
-          <div style={{ display: dateFiltersOpen || createdAtStart || createdAtEnd ? 'flex' : 'none', gap: 8, flexWrap: 'wrap' }}>
-          <DatePicker
-            showTime
-            allowClear
-            placeholder="开始时间"
-            onChange={(value) => { setPage(1); setCreatedAtStart(value ? value.toISOString() : '') }}
-          />
-          <DatePicker
-            showTime
-            allowClear
-            placeholder="结束时间"
-            onChange={(value) => { setPage(1); setCreatedAtEnd(value ? value.toISOString() : '') }}
-          />
-          </div>
+          <AccountFilterBar key={currentPlatform} state={filterState} onChange={changeFilters} />
         </div>
+        <Space size={6} className="accounts-count">
+          <Text type="secondary" style={{ fontSize: 11 }}>共 {total} 个账号</Text>
+          <Button
+            size="small"
+            icon={<ReloadOutlined spin={loading} />}
+            onClick={load}
+            aria-label="刷新账号"
+            title="刷新账号"
+          />
+        </Space>
       </div>
       <div className="admin-save-bar">
-        <Text type={selectedRowKeys.length > 0 ? 'success' : 'secondary'} style={{ fontSize: 12 }}>{selectedRowKeys.length > 0 ? `已选 ${selectedRowKeys.length} 个账号` : '未勾选时，批量操作使用当前筛选范围'}</Text>
+        {selectedRowKeys.length > 0 ? (
+          <Text type="success" style={{ fontSize: 11 }}>已选 {selectedRowKeys.length} 个账号</Text>
+        ) : createdAtStart || createdAtEnd ? (
+          <Text type="warning" style={{ fontSize: 11 }}>注册时间仅用于列表和导出，批量操作请先勾选账号</Text>
+        ) : (
+          <Text type="secondary" style={{ fontSize: 11 }}>未勾选时按当前筛选范围</Text>
+        )}
         <Space wrap className="admin-action-group">
+          {isChatgptPlatform ? (
+            <Button
+              type="primary"
+              ghost
+              icon={<TeamOutlined />}
+              onClick={openTeamInviteModal}
+              title="选择 Team，查看人数与席位并邀请成员"
+            >
+              协议邀请入 Team
+            </Button>
+          ) : null}
           {currentPlatform === 'chatgpt' && (
             <Dropdown
               trigger={['click']}
@@ -1701,10 +3162,44 @@ export default function Accounts() {
           {currentPlatform === 'chatgpt' && (
             <Button
               icon={<KeyOutlined />}
+              onClick={() => {
+                setLoginTaskId(null)
+                setLoginModalOpen(true)
+              }}
+              disabled={total === 0}
+            >
+              {selectedRowKeys.length > 0 ? `密码 + 2FA 登录 (${selectedRowKeys.length})` : '密码 + 2FA 登录'}
+            </Button>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              icon={<KeyOutlined />}
               onClick={() => setBackfillRtModalOpen(true)}
               disabled={total === 0}
             >
               {selectedRowKeys.length > 0 ? `补 RT (${selectedRowKeys.length})` : '补 RT'}
+            </Button>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              icon={<KeyOutlined />}
+              onClick={() => {
+                setBind2faTaskId(null)
+                setBind2faModalOpen(true)
+              }}
+              disabled={selectedRowKeys.length === 0}
+            >
+              {selectedRowKeys.length > 0 ? `绑定 2FA (${selectedRowKeys.length})` : '绑定 2FA'}
+            </Button>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              icon={<SafetyCertificateOutlined />}
+              onClick={openRotate2faModal}
+              disabled={selectedRotatableCount === 0}
+              title="仅处理当前勾选中已有旧 TOTP 密钥的账号"
+            >
+              换绑 2FA{selectedRotatableCount > 0 ? ` (${selectedRotatableCount})` : ''}
             </Button>
           )}
           {isChatgptPlatform && batchUploadMenuItems.length > 0 && (
@@ -1755,6 +3250,108 @@ export default function Accounts() {
               </Button>
             </Popconfirm>
           )}
+          {currentPlatform === 'chatgpt' && (
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: QUALITY_MARK_ACTIONS,
+                onClick: ({ key }) => handleQualityMark(key),
+              }}
+            >
+              <Button
+                icon={<FilterOutlined />}
+                loading={qualityMarkLoading}
+                disabled={total === 0 && selectedRowKeys.length === 0}
+                title="勾选后标记所选账号；未勾选时标记当前筛选范围"
+              >
+                质量标记{selectedRowKeys.length > 0 ? ` (${selectedRowKeys.length})` : ''}
+              </Button>
+            </Dropdown>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: SMS_VERIFICATION_ACTIONS.map((action) => ({
+                  key: action.key,
+                  label: selectedRowKeys.length > 0
+                    ? `${action.label}（所选 ${selectedRowKeys.length} 个）`
+                    : `${action.label}（当前筛选 ${total} 个）`,
+                  disabled: selectedRowKeys.length === 0 && total === 0,
+                })),
+                onClick: ({ key }) => {
+                  const verified = key === 'verified'
+                  const scopeLabel = selectedRowKeys.length > 0
+                    ? `所选 ${selectedRowKeys.length} 个账号`
+                    : `当前筛选范围内 ${total} 个账号`
+                  if (!verified) {
+                    Modal.confirm({
+                      title: `确认清除${scopeLabel}的接码记录？`,
+                      content: '清除后这些账号会显示为「无接码记录」，原有真实接码记录也会一并清除。',
+                      okText: '清除',
+                      cancelText: '取消',
+                      okButtonProps: { danger: true },
+                      onOk: () => handleSmsVerificationMark(false),
+                    })
+                    return
+                  }
+                  handleSmsVerificationMark(true)
+                },
+              }}
+            >
+              <Button
+                icon={<CheckCircleOutlined />}
+                loading={smsMarkLoading}
+                disabled={total === 0 && selectedRowKeys.length === 0}
+                title="勾选后标记所选账号；未勾选时标记当前筛选范围"
+              >
+                接码标记{selectedRowKeys.length > 0 ? ` (${selectedRowKeys.length})` : ''}
+              </Button>
+            </Dropdown>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              icon={<ExperimentOutlined />}
+              onClick={() => {
+                setCcfpTaskId(null)
+                setCcfpModalOpen(true)
+              }}
+              disabled={total === 0 && selectedRowKeys.length === 0}
+              title="用 ccfingerprint 逐账号检测 Codex 推理能力，并按结论自动写降智标记"
+            >
+              CCFP 降智检测{selectedRowKeys.length > 0 ? ` (${selectedRowKeys.length})` : ''}
+            </Button>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              icon={<SafetyCertificateOutlined />}
+              loading={unrecoverableLoading}
+              disabled={total === 0}
+              onClick={handleMarkUnrecoverable}
+              title="标记 OpenAI 已停用，或邮箱失效且无 TOTP、无法重登的账号"
+            >
+              {selectedRowKeys.length > 0
+                ? `标记可清理 (${selectedRowKeys.length})`
+                : '标记可清理'}
+            </Button>
+          )}
+          {currentPlatform === 'chatgpt' && (
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              loading={cleanupDeleteLoading}
+              disabled={
+                total === 0
+                || (selectedRowKeys.length === 0 && !filterCleanupStatus.some((value) => CLEANUP_DELETABLE_FILTERS.has(value)))
+              }
+              onClick={handleDeleteUnrecoverable}
+              title="只永久删除有明确证据的账号；未勾选时需先筛选“可删除”"
+            >
+              {selectedRowKeys.length > 0
+                ? `删除可清理 (${selectedRowKeys.length})`
+                : '删除当前可清理'}
+            </Button>
+          )}
           {selectedRowKeys.length > 0 && (
             <Popconfirm
               title={`确认删除选中的 ${selectedRowKeys.length} 个账号？`}
@@ -1781,18 +3378,19 @@ export default function Accounts() {
       </Card>
 
       <div ref={viewportRef} className="admin-table-viewport">
-      <Table className="admin-table"
+      <Table className="admin-table accounts-table"
         rowKey="id"
         columns={columns}
         dataSource={accounts}
         loading={loading}
-        size="middle"
+        size="small"
         rowSelection={{
           selectedRowKeys,
           onChange: setSelectedRowKeys,
+          fixed: true,
         }}
-        pagination={{ total, current: page, pageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], onChange: (p, ps) => { setPage(p); setPageSize(ps) } }}
-        scroll={{ x: isChatgptPlatform ? 1300 : 980, y: bodyHeight }}
+        pagination={{ size: 'small', total, current: page, pageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], onChange: (p, ps) => { setPage(p); setPageSize(ps) } }}
+        scroll={{ x: isChatgptPlatform ? 1900 : 980, y: bodyHeight }}
         onRow={(record) => ({
           onDoubleClick: () => {
             setCurrentAccount(record)
@@ -1801,6 +3399,286 @@ export default function Accounts() {
         })}
       />
       </div>
+
+      <Modal
+        title="协议邀请入 Team"
+        open={teamInviteModalOpen}
+        onCancel={closeTeamInviteModal}
+        onOk={startTeamInviteTask}
+        okText="开始自动入组"
+        cancelText="关闭"
+        confirmLoading={teamInviteStarting}
+        okButtonProps={{
+          disabled: (
+            Boolean(teamInviteTaskId)
+            || teamInviteSnapshotLoading
+            || !teamInviteCanStart
+          ),
+        }}
+        maskClosable={false}
+        width={820}
+        footer={teamInviteTaskId ? null : undefined}
+      >
+        {teamInviteTaskId ? (
+          <TaskLogPanel
+            taskId={teamInviteTaskId}
+            kind="team_invite"
+            onDone={load}
+            fitHeight
+          />
+        ) : (
+          <Space direction="vertical" size={14} style={{ display: 'flex' }}>
+            <div>
+              <Space align="center" size={8} wrap>
+                <Text strong>选择 Team</Text>
+                <Tag color={teamInviteCapacityState.color}>
+                  {teamInviteSnapshotLoading ? '同步中' : teamInviteCapacityState.label}
+                </Tag>
+              </Space>
+              <Select
+                showSearch
+                optionFilterProp="label"
+                loading={teamInviteCandidatesLoading}
+                value={teamInviteWorkspaceId}
+                onChange={selectTeamInviteWorkspace}
+                style={{ width: '100%', marginTop: 6 }}
+                placeholder="选择要邀请加入的 Team"
+                options={teamInviteWorkspaces.map((item) => ({
+                  value: item.workspace_id,
+                  label: teamWorkspaceOptionLabel(item),
+                }))}
+                notFoundContent={
+                  teamInviteCandidatesLoading
+                    ? '加载中'
+                    : '没有已确认的 Team 工作区，请先到 Team 页面同步'
+                }
+              />
+            </div>
+
+            {teamInviteSelectedWorkspace ? (
+              <div className="team-stat-strip">
+                <div className="team-stat">
+                  <span className="team-stat-label">团队人数</span>
+                  <span className="team-stat-value">{teamInviteMemberCount ?? '-'}</span>
+                  <span className="team-stat-hint">远端成员</span>
+                </div>
+                <div className="team-stat">
+                  <span className="team-stat-label">席位已用</span>
+                  <span className="team-stat-value">
+                    {teamInviteCapacity?.status === 'known'
+                      ? `${teamInviteCapacity.used_seats ?? '-'} / ${teamInviteCapacity.total_seats ?? '-'}`
+                      : '-'}
+                  </span>
+                  <span className="team-stat-hint">已分配 / 已购</span>
+                </div>
+                <div className="team-stat">
+                  <span className="team-stat-label">待接受邀请</span>
+                  <span className="team-stat-value">{teamInvitePendingCount ?? '-'}</span>
+                  <span className="team-stat-hint">尚未加入成员</span>
+                </div>
+                <div className="team-stat">
+                  <span className="team-stat-label">可再邀请</span>
+                  <span className="team-stat-value">
+                    {teamInviteCapacity?.status === 'known'
+                      ? teamInviteCapacity.invitable_seats ?? '-'
+                      : '-'}
+                  </span>
+                  <span className="team-stat-hint">已扣除待邀请</span>
+                </div>
+              </div>
+            ) : null}
+
+            {teamInviteSnapshotLoading ? (
+              <Alert
+                type="info"
+                showIcon
+                message="正在同步团队人数、待邀请和席位容量"
+              />
+            ) : null}
+
+            {teamInviteSnapshotError ? (
+              <Alert
+                type="error"
+                showIcon
+                message="Team 同步失败"
+                description={teamInviteSnapshotError}
+                action={teamInviteSelectedWorkspace ? (
+                  <Button
+                    size="small"
+                    onClick={() => void syncTeamInviteWorkspace(teamInviteSelectedWorkspace)}
+                  >
+                    重试
+                  </Button>
+                ) : null}
+              />
+            ) : null}
+
+            {!teamInviteSnapshotLoading
+              && teamInviteSelectedWorkspace
+              && teamInviteCapacity?.status !== 'known' ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  message="席位数未同步"
+                  description="当前只能看到成员与待邀请数量，无法判断是否还能邀请。请点击“刷新团队”重试。"
+                />
+              ) : null}
+
+            {teamInviteCapacity?.status === 'known'
+              && teamInviteSeatType === 'default'
+              && teamInviteCapacity.is_full ? (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message="默认席位已满"
+                  description={`当前已分配 ${teamInviteCapacity.used_seats ?? '-'} / ${teamInviteCapacity.total_seats ?? '-'} 席，待接受邀请已占住剩余名额。仍可发送邀请，但成员接受前需要先释放席位或增加席位。`}
+                />
+              ) : teamInviteCapacity?.status === 'known'
+                && teamInviteCapacity.invitable_seats != null
+                && teamInviteInviteeIds.length > teamInviteCapacity.invitable_seats ? (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`当前还可再邀请 ${teamInviteCapacity.invitable_seats} 人，已选择 ${teamInviteInviteeIds.length} 人`}
+                  description="邀请会发送成功，但成员接受前需要确保 Team 有空余席位。"
+                />
+              ) : null}
+
+            {teamInviteSnapshot?.warnings?.length ? (
+              <Alert
+                type="warning"
+                showIcon
+                message="部分 Team 信息未同步"
+                description={teamInviteSnapshot.warnings.join('；')}
+              />
+            ) : null}
+
+            {teamInviteSelectedWorkspace ? (
+              <div>
+                <Space align="center" wrap size={8}>
+                  <Text strong>管理员</Text>
+                  <Tag color="processing">
+                    {teamInviteOwnerRole || '管理员'}
+                  </Tag>
+                  <Text type="secondary">
+                    {teamInviteSnapshot?.owner.email || teamInviteSelectedWorkspace.owner_email}
+                  </Text>
+                  <Button
+                    size="small"
+                    icon={<SyncOutlined />}
+                    loading={teamInviteSnapshotLoading}
+                    onClick={() => void syncTeamInviteWorkspace(teamInviteSelectedWorkspace)}
+                  >
+                    刷新团队
+                  </Button>
+                </Space>
+                <div style={{ marginTop: 4 }}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    工作区 ID：{teamInviteSelectedWorkspace.workspace_id}
+                    {teamInviteSnapshot?.checked_at
+                      ? ` · 同步于 ${formatSyncTime(teamInviteSnapshot.checked_at)}`
+                      : ''}
+                  </Text>
+                </div>
+              </div>
+            ) : null}
+
+            <div>
+              <Space align="center" wrap size={8}>
+                <Text strong>待邀请成员</Text>
+                <Tag color={teamInviteInviteeIds.length > 0 ? 'blue' : 'default'}>
+                  已选 {teamInviteInviteeIds.length} 人
+                </Tag>
+                {selectedRowKeys.length > 0 ? (
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    已带入账号表格中勾选的账号
+                  </Text>
+                ) : null}
+              </Space>
+              <Select
+                mode="multiple"
+                showSearch
+                maxTagCount="responsive"
+                optionFilterProp="label"
+                value={teamInviteInviteeIds}
+                onChange={setTeamInviteInviteeIds}
+                options={teamInviteMemberOptions}
+                placeholder="搜索账号池成员；已在 Team、待邀请或无接码记录的账号不可选"
+                style={{ width: '100%', marginTop: 6 }}
+                notFoundContent="没有可邀请的账号"
+              />
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                这里只选择要邀请的成员，Team 由上方下拉框决定。
+              </Text>
+            </div>
+
+            <div>
+              <Text strong>席位类型</Text>
+              <Select
+                value={teamInviteSeatType}
+                onChange={setTeamInviteSeatType}
+                style={{ width: '100%', marginTop: 6 }}
+                options={[
+                  { value: 'default', label: 'Default seat（固定席位）' },
+                  { value: 'usage_based', label: 'Usage-based seat（按量席位）' },
+                ]}
+              />
+            </div>
+
+            <Alert
+              type="info"
+              showIcon
+              message={`将邀请 ${teamInviteInviteeIds.length} 个成员加入 ${teamInviteSnapshot?.workspace.workspace_name || teamInviteSelectedWorkspace?.workspace_name || teamInviteSelectedWorkspace?.workspace_id || 'Team'}`}
+              description="管理员账号会根据所选 Team 自动绑定，无需再选主号。邀请会占用可邀请名额，但成员接受邀请前仍需有空余席位。"
+            />
+            <div>
+              <Space wrap>
+                <Button
+                  onClick={() => openTeamInviteList(teamInviteInviteeIds)}
+                  loading={teamInviteLoading}
+                  disabled={teamInviteInviteeIds.length === 0}
+                >
+                  查看/复制邀请邮箱
+                </Button>
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  成员需已在账号池中登记为已接码
+                </Text>
+              </Space>
+            </div>
+          </Space>
+        )}
+      </Modal>
+
+      <Modal
+        title={`Team 邀请清单 · ${teamInviteEmails.length} 个邮箱`}
+        open={teamInviteEmails.length > 0}
+        onCancel={() => setTeamInviteEmails([])}
+        footer={[
+          <Button key="chatgpt" icon={<LinkOutlined />} href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">
+            打开 ChatGPT
+          </Button>,
+          <Button
+            key="copy"
+            icon={<CopyOutlined />}
+            type="primary"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(teamInviteEmails.join('\n'))
+                message.success('邀请邮箱已复制')
+              } catch {
+                message.error('复制失败，请在清单中手动复制邮箱')
+              }
+            }}
+          >
+            复制邮箱
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" style={{ display: 'flex' }}>
+          <Text>用主号切换到目标工作区，在「工作区设置 → 成员」发送邀请。成员接受后，选中账号并运行「状态同步 → 同步所选本地状态」。</Text>
+          <Input.TextArea aria-label="邀请邮箱" readOnly autoSize={{ minRows: 3, maxRows: 8 }} value={teamInviteEmails.join('\n')} />
+        </Space>
+      </Modal>
 
       <Modal
         title={`注册 ${currentPlatform}`}
@@ -1812,6 +3690,14 @@ export default function Accounts() {
       >
         {!taskId ? (
           <Form form={registerForm} layout="vertical" onFinish={handleRegister}>
+            {currentPlatform === 'chatgpt' && (
+              <div style={{ marginBottom: 18 }}>
+                <ChatGPTBind2faSwitch
+                  enabled={chatgptBind2fa}
+                  onChange={setChatgptBind2fa}
+                />
+              </div>
+            )}
             <Form.Item name="count" label="注册数量" initialValue={1} rules={[{ required: true }]}>
               <Input type="number" min={1} />
             </Form.Item>
@@ -1841,12 +3727,6 @@ export default function Accounts() {
                   <ChatGPTRegistrationModeSwitch
                     mode={chatgptRegistrationMode}
                     onChange={setChatgptRegistrationMode}
-                  />
-                </Form.Item>
-                <Form.Item label="绑定 2FA">
-                  <ChatGPTBind2faSwitch
-                    enabled={chatgptBind2fa}
-                    onChange={setChatgptBind2fa}
                   />
                 </Form.Item>
               </>
@@ -1926,6 +3806,266 @@ export default function Accounts() {
       </Modal>
 
       <Modal
+        title="CCFP 降智检测"
+        open={ccfpModalOpen}
+        onCancel={closeCcfpModal}
+        footer={null}
+        width={ccfpTaskId ? 760 : 560}
+        maskClosable={false}
+      >
+        {!ccfpTaskId ? (
+          <>
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={
+                selectedRowKeys.length > 0
+                  ? `逐个检测所选 ${selectedRowKeys.length} 个账号`
+                  : `逐个检测当前筛选的 ${total} 个账号`
+              }
+              description="ccfingerprint 会生成随机推理题单，用该账号自己的 Codex 凭据发送并本地评分。每个账号消耗一次 Codex 调用；明确降智会自动写质量标记，疑似降智默认只记录不标记。"
+            />
+            <Form form={ccfpForm} layout="vertical" onFinish={handleCcfpCheck}>
+              <Form.Item
+                name="model"
+                label="Codex 模型"
+                initialValue="gpt-5.5"
+                rules={[{ required: true, message: '请填写账号可用的 Codex 模型名' }]}
+                extra="填该账号实际可用的模型，例如 gpt-5.5；模型不可用会在任务日志里按账号报错。"
+              >
+                <Input placeholder="gpt-5.5" autoComplete="off" />
+              </Form.Item>
+              <Form.Item
+                name="level"
+                label="题量"
+                initialValue="quick"
+                extra="quick 12 题，standard 23 题，full 46 题。题越多越准，也越慢。"
+              >
+                <Select
+                  options={[
+                    { value: 'quick', label: '快速 · 12 题' },
+                    { value: 'standard', label: '标准 · 23 题' },
+                    { value: 'full', label: '完整 · 46 题' },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item
+                name="auto_mark_questionable"
+                label="疑似降智也自动标记"
+                initialValue={false}
+                valuePropName="checked"
+                extra="关闭时只有 ccfingerprint 明确判定降智才写标记；打开后疑似降智也会写成降智。"
+              >
+                <Switch />
+              </Form.Item>
+              <Form.Item
+                name="concurrency"
+                label="并发数"
+                initialValue={1}
+                extra="每个账号一次 Codex 调用，建议 1-2，避免触发限流。"
+              >
+                <InputNumber min={1} max={4} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item name="delay_seconds" label="账号间隔（秒）" initialValue={0}>
+                <InputNumber min={0} precision={1} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item>
+                <Button type="primary" htmlType="submit" block loading={ccfpLoading}>
+                  开始检测
+                </Button>
+              </Form.Item>
+            </Form>
+          </>
+        ) : (
+          <TaskLogPanel taskId={ccfpTaskId} kind="ccfp_check" onDone={() => { load() }} />
+        )}
+      </Modal>
+
+      <Modal
+        title="登录并获取凭证"
+        open={loginModalOpen}
+        onCancel={closeLoginModal}
+        footer={null}
+        width={loginTaskId ? 720 : 540}
+        maskClosable={false}
+      >
+        {!loginTaskId ? (
+          <>
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={
+                selectedRowKeys.length > 0
+                  ? `处理所选 ${selectedRowKeys.length} 个账号`
+                  : `处理当前筛选的 ${total} 个账号`
+              }
+              description="使用邮箱和密码登录，遇到 2FA 时自动使用导入的 TOTP 密钥，不会主动读取邮箱；只有 OpenAI 强制要求邮箱验证码时才需要收件通道。成功后回填 AccessToken、RefreshToken 和 SessionToken，再运行状态同步即可识别 Team 工作区。"
+            />
+            <Form form={loginForm} layout="vertical" onFinish={handleChatGPTLogin}>
+              <Form.Item
+                name="only_missing_login"
+                label="只登录缺凭证的账号"
+                initialValue={true}
+                valuePropName="checked"
+                extra="关掉会给已有 AT/Session 的账号也重新登录一遍"
+              >
+                <Switch />
+              </Form.Item>
+              <Form.Item name="concurrency" label="并发数" initialValue={1}>
+                <InputNumber min={1} max={10} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="delay_seconds"
+                label="每个账号间隔(秒)"
+                initialValue={5}
+                extra="登录会连续访问授权接口，建议保持串行并留出间隔"
+              >
+                <InputNumber min={0} precision={1} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item>
+                <Button type="primary" htmlType="submit" block loading={loginLoading}>
+                  开始登录
+                </Button>
+              </Form.Item>
+            </Form>
+          </>
+        ) : (
+          <TaskLogPanel taskId={loginTaskId} kind="chatgpt_login" onDone={() => { load() }} />
+        )}
+      </Modal>
+
+      <Modal
+        title="批量绑定 2FA"
+        open={bind2faModalOpen}
+        onCancel={closeBind2faModal}
+        footer={null}
+        width={bind2faTaskId ? 720 : 540}
+        maskClosable={false}
+      >
+        {!bind2faTaskId ? (
+          <>
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={`处理所选 ${selectedRowKeys.length} 个账号`}
+              description={`只会处理其中没有 TOTP 密钥的账号。当前页还有 ${missing2faCount} 个未绑定，可先用上方“2FA 状态”筛选为“2FA 未绑定”再勾选。`}
+            />
+            <Form form={bind2faForm} layout="vertical" onFinish={handleBind2fa}>
+              <Form.Item
+                name="allow_login"
+                label="会话失效时用邮箱密码重登"
+                initialValue={true}
+                valuePropName="checked"
+                extra="复用现有会话失败后会重新登录，可能需要读取一封邮箱验证码"
+              >
+                <Switch />
+              </Form.Item>
+              <Form.Item name="concurrency" label="并发数" initialValue={1}>
+                <InputNumber min={1} max={10} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="delay_seconds"
+                label="每个账号间隔(秒)"
+                initialValue={3}
+                extra="2FA enroll 会连续访问授权接口，建议保持串行并留出间隔"
+              >
+                <InputNumber min={0} precision={1} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item>
+                <Button type="primary" htmlType="submit" block loading={bind2faLoading}>
+                  开始绑定所选账号
+                </Button>
+              </Form.Item>
+            </Form>
+          </>
+        ) : (
+          <TaskLogPanel taskId={bind2faTaskId} kind="bind_2fa" onDone={() => { load() }} />
+        )}
+      </Modal>
+
+      <Modal
+        title="批量换绑 2FA"
+        open={rotate2faModalOpen}
+        onCancel={closeRotate2faModal}
+        footer={null}
+        width={rotate2faTaskId ? 720 : 560}
+        maskClosable={false}
+      >
+        {!rotate2faTaskId ? (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`将替换 ${rotate2faAccountIds.length} 个账号现有的 TOTP 密钥`}
+              description="只有新因子激活并通过服务端复核后才会覆盖旧密钥。若激活结果不确定，系统会保留旧密钥，并在账号详情里单独显示候选新密钥供核验。"
+            />
+            {rotate2faIgnoredCount > 0 ? (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={`已自动忽略 ${rotate2faIgnoredCount} 个没有旧 TOTP 密钥的账号`}
+                description="这些账号应使用“绑定 2FA”，不能执行换绑。"
+              />
+            ) : null}
+            <Form form={rotate2faForm} layout="vertical" onFinish={handleRotate2fa}>
+              <Form.Item
+                name="allow_login"
+                label="现有会话失效时，用密码 + 旧 TOTP 重登"
+                initialValue={true}
+                valuePropName="checked"
+                extra="换绑流程不读取邮箱验证码，登录时只使用账号密码和当前仍有效的旧 TOTP。"
+              >
+                <Switch />
+              </Form.Item>
+              <Form.Item name="concurrency" label="并发数" initialValue={1}>
+                <InputNumber min={1} max={10} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="delay_seconds"
+                label="每个账号间隔(秒)"
+                initialValue={3}
+                extra="MFA 激活接口容易触发 429，建议保持串行并留出间隔。"
+              >
+                <InputNumber min={0} precision={1} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="confirm_replace"
+                valuePropName="checked"
+                rules={[
+                  {
+                    validator: (_, checked) =>
+                      checked
+                        ? Promise.resolve()
+                        : Promise.reject(new Error('请确认替换旧 TOTP 密钥')),
+                  },
+                ]}
+              >
+                <Checkbox>
+                  我确认替换上述账号的现有 TOTP，旧密钥可能在换绑后失效
+                </Checkbox>
+              </Form.Item>
+              <Form.Item>
+                <Button type="primary" danger htmlType="submit" block loading={rotate2faLoading}>
+                  确认换绑所选账号
+                </Button>
+              </Form.Item>
+            </Form>
+          </>
+        ) : (
+          <TaskLogPanel
+            taskId={rotate2faTaskId}
+            kind="rotate_2fa"
+            onDone={() => { load() }}
+          />
+        )}
+      </Modal>
+
+      <Modal
         title="手动新增账号"
         open={addModalOpen}
         onCancel={() => { setAddModalOpen(false); addForm.resetFields(); }}
@@ -1965,9 +4105,12 @@ export default function Accounts() {
         filters={{
           platform: currentPlatform,
           email: search,
-          status: filterStatus,
-          plus_status: filterPlusStatus,
-          sms_verified: filterSmsVerified,
+          status: joinFilterValues(filterStatus),
+          plus_status: joinFilterValues(filterPlusStatus),
+          sms_verified: joinFilterValues(filterSmsVerified),
+          two_factor_status: joinFilterValues(filterTwoFactorStatus),
+          quality_status: joinFilterValues(filterQualityStatus),
+          cleanup_status: joinFilterValues(filterCleanupStatus),
           created_at_start: createdAtStart,
           created_at_end: createdAtEnd,
         }}
@@ -1987,9 +4130,22 @@ export default function Accounts() {
         confirmLoading={importLoading}
         maskClosable={false}
       >
-        <p style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-muted)' }}>
-          每行格式: <code style={{ background: 'var(--bg-subtle)', padding: '2px 4px', borderRadius: 4 }}>email password [cashier_url]</code>
-        </p>
+        <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.8 }}>
+          每行一个账号，支持多行粘贴。
+          {isChatgptPlatform && (
+            <>
+              <br />
+              单行 JSON 对象必填 <code>email</code> 和 <code>password</code>，可带 <code>2fa</code>、<code>phone</code> 和 Token 等字段。
+            </>
+          )}
+          <br />
+          <code style={{ background: 'var(--bg-subtle)', padding: '2px 4px', borderRadius: 4 }}>邮箱----密码</code>
+          {' '}或{' '}
+          <code style={{ background: 'var(--bg-subtle)', padding: '2px 4px', borderRadius: 4 }}>邮箱----密码----2FA密钥</code>
+          <br />
+          ChatGPT 还兼容导出格式：<code>邮箱----密码----2FA----RefreshToken</code>、<code>邮箱----密码----2FA----AccessToken----RefreshToken</code>。
+          只有邮箱、密码和 2FA 密钥时使用<code>邮箱----密码----2FA密钥</code>导入，不需要先提供 AT、RT 或邮箱读取权限；2FA 可填 Base32 密钥或完整的 <code>otpauth://totp/...</code> 链接。
+        </div>
         <Input.TextArea
           value={importText}
           onChange={(e) => setImportText(e.target.value)}
@@ -2011,6 +4167,52 @@ export default function Accounts() {
       >
         {currentAccount && (
           <>
+            {currentPlatform === 'chatgpt' && verificationEmail.includes('@') ? (
+              <DetailSection title="邮箱验证码">
+                <Space direction="vertical" size={8} style={{ display: 'flex' }}>
+                  <Space wrap>
+                    <Text copyable>{verificationEmail}</Text>
+                    <Button
+                      size="small"
+                      onClick={fetchLatestEmailCode}
+                      loading={emailCodeLoading}
+                    >
+                      查询最新验证码
+                    </Button>
+                    {isOutlookMailbox ? (
+                      <Button
+                        size="small"
+                        icon={<LinkOutlined />}
+                        href="https://outlook.live.com/mail/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        打开 Outlook 收件箱
+                      </Button>
+                    ) : null}
+                  </Space>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    只查询现有邮件，不会触发发送新验证码。
+                  </Text>
+                  {latestEmailCode ? (
+                    <Alert
+                      type="success"
+                      showIcon
+                      message={(
+                        <Space wrap>
+                          <Text strong copyable={{ text: latestEmailCode.code }}>
+                            {latestEmailCode.code}
+                          </Text>
+                          <Text type="secondary">
+                            {latestEmailCode.provider || latestEmailCode.email}
+                          </Text>
+                        </Space>
+                      )}
+                    />
+                  ) : null}
+                </Space>
+              </DetailSection>
+            ) : null}
             <Form form={detailForm} layout="vertical" initialValues={currentAccount}>
               <Form.Item name="status" label="状态">
                 <Select
@@ -2027,6 +4229,16 @@ export default function Accounts() {
               <Form.Item name="token" label="Access Token">
                 <Input.TextArea rows={2} style={{ fontFamily: 'monospace' }} />
               </Form.Item>
+              {isChatgptPlatform ? (
+                <Form.Item
+                  name="sms_verified"
+                  valuePropName="checked"
+                  extra="手动勾选后该账号会显示为已接码，并参与已接码筛选；取消勾选会清除接码记录。"
+                  style={{ marginBottom: 8 }}
+                >
+                  <Checkbox>已接码（手动标记）</Checkbox>
+                </Form.Item>
+              ) : null}
             </Form>
             {(() => {
               const rt = getRefreshToken(currentAccount)
@@ -2055,9 +4267,22 @@ export default function Accounts() {
                 </div>
               )
             })()}
+            {currentAccount.twoFactorRotation
+              && Object.keys(currentAccount.twoFactorRotation).length > 0 ? (
+                <div style={{ marginTop: 12 }}>
+                  <TwoFactorRotationAlert
+                    rotation={currentAccount.twoFactorRotation}
+                    email={currentAccount.email}
+                  />
+                </div>
+              ) : null}
             {currentAccount.totpSecret ? (
               <div style={{ marginTop: 8 }}>
-                <div style={{ marginBottom: 4, fontWeight: 500, fontSize: 13 }}>TOTP 2FA 密钥</div>
+                <div style={{ marginBottom: 4, fontWeight: 500, fontSize: 13 }}>
+                  {currentAccount.twoFactorRotation?.status === 'pending_activation'
+                    ? '当前保留的旧 TOTP 2FA 密钥'
+                    : 'TOTP 2FA 密钥'}
+                </div>
                 <div
                   style={{
                     display: 'flex',

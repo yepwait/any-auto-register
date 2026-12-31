@@ -20,6 +20,10 @@ from typing import Any, Callable, Optional, Sequence
 SEPARATOR = "----"
 
 
+class ExportFormatError(ValueError):
+    """所选账号无法由该导出格式表示。"""
+
+
 def _extra_of(account: Any) -> dict:
     getter = getattr(account, "get_extra", None)
     if callable(getter):
@@ -101,6 +105,7 @@ class ExportFormat:
     description: str
     columns: tuple[str, ...] = ()
     extension: str = "txt"
+    max_accounts: Optional[int] = None
     # 单列格式（一行一个 token）里空行没有任何意义，直接把这一行丢掉；
     # 多列格式相反，空字段必须留着占位。
     skip_empty_rows: bool = False
@@ -158,6 +163,30 @@ def _render_json(accounts: Sequence[Any]) -> str:
             }
         )
     return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+def _single_export_account(accounts: Sequence[Any]) -> Any:
+    if len(accounts) != 1:
+        raise ExportFormatError("该导出格式每次只能包含 1 个账号")
+    return accounts[0]
+
+
+def _render_cpa_json(accounts: Sequence[Any]) -> str:
+    from platforms.chatgpt.cpa_upload import generate_token_json
+    from services.chatgpt_sync import build_chatgpt_sync_account
+
+    token_data = generate_token_json(build_chatgpt_sync_account(_single_export_account(accounts)))
+    return json.dumps(token_data, ensure_ascii=False, indent=2)
+
+
+def _render_sub2api_json(accounts: Sequence[Any]) -> str:
+    from platforms.chatgpt.sub2api_upload import _build_sub2api_account_payload
+    from services.chatgpt_sync import build_chatgpt_sync_account
+
+    payload = _build_sub2api_account_payload(
+        build_chatgpt_sync_account(_single_export_account(accounts))
+    )
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 _FORMAT_LIST: tuple[ExportFormat, ...] = (
@@ -239,10 +268,26 @@ _FORMAT_LIST: tuple[ExportFormat, ...] = (
     ),
     ExportFormat(
         id="json",
-        label="JSON（全字段）",
-        description="给脚本二次处理用",
+        label="JSON（通用账号行数组）",
+        description="通用字段数组，供脚本二次处理；不是 CPA / Sub2API 导入文件",
         extension="json",
         renderer=_render_json,
+    ),
+    ExportFormat(
+        id="cpa_json",
+        label="CPA Auth JSON（单账号）",
+        description="单个 CPA auth-file JSON，可直接使用现有 CPA 上传接口导入；每次仅限 1 个账号",
+        extension="json",
+        max_accounts=1,
+        renderer=_render_cpa_json,
+    ),
+    ExportFormat(
+        id="sub2api_json",
+        label="Sub2API JSON（单账号）",
+        description="匹配现有 Sub2API 创建账号 payload，group_ids 使用现有默认 [2]；每次仅限 1 个账号",
+        extension="json",
+        max_accounts=1,
+        renderer=_render_sub2api_json,
     ),
 )
 
@@ -258,6 +303,7 @@ def list_export_formats() -> list[dict]:
             "label": f.label,
             "description": f.description,
             "extension": f.extension,
+            "max_accounts": f.max_accounts,
             "columns": [EXPORT_FIELDS[c].label for c in f.columns],
             "sample": f.sample,
         }
@@ -283,6 +329,12 @@ def render_account_row(account: Any, fmt: ExportFormat) -> Optional[str]:
 
 def render_accounts(accounts: Sequence[Any], format_id: str) -> str:
     fmt = resolve_export_format(format_id)
+    if not accounts:
+        return ""
+    if fmt.max_accounts is not None and len(accounts) > fmt.max_accounts:
+        raise ExportFormatError(
+            f"{fmt.label} 每次只能导出 {fmt.max_accounts} 个账号，当前选择了 {len(accounts)} 个"
+        )
     if fmt.renderer is not None:
         return fmt.renderer(accounts)
     lines = []

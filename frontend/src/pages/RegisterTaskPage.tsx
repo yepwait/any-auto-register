@@ -335,6 +335,12 @@ export default function RegisterTaskPage() {
           </Space>
           {platform === 'chatgpt' && (
             <>
+              <Form.Item>
+                <ChatGPTBind2faSwitch
+                  enabled={chatgptBind2fa}
+                  onChange={setChatgptBind2fa}
+                />
+              </Form.Item>
               <Form.Item label="注册方式">
                 <ChatGPTRegisterFlowSelect
                   flow={chatgptRegisterFlow}
@@ -345,12 +351,6 @@ export default function RegisterTaskPage() {
                 <ChatGPTRegistrationModeSwitch
                   mode={chatgptRegistrationMode}
                   onChange={setChatgptRegistrationMode}
-                />
-              </Form.Item>
-              <Form.Item label="绑定 2FA">
-                <ChatGPTBind2faSwitch
-                  enabled={chatgptBind2fa}
-                  onChange={setChatgptBind2fa}
                 />
               </Form.Item>
             </>

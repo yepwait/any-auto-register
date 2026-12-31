@@ -10,19 +10,24 @@ interface TaskLogPanelProps {
   /** 任务类型只影响文案，日志流对所有后台任务都是同一套 */
   kind?: TaskKind
   operation?: 'link' | 'pay'
+  fitHeight?: boolean
 }
 
-export type TaskKind = 'register' | 'backfill_rt' | 'bind_2fa' | 'payment' | 'inspection' | 'sms_stock' | 'chatgpt_web_pool' | 'chatgpt_web_pool_register'
+export type TaskKind = 'register' | 'backfill_rt' | 'bind_2fa' | 'rotate_2fa' | 'chatgpt_login' | 'team_invite' | 'payment' | 'inspection' | 'sms_stock' | 'chatgpt_web_pool' | 'chatgpt_web_pool_register' | 'ccfp_check'
 
 const KIND_TEXT: Record<TaskKind, { success: string; registered: string; total: string; done: string }> = {
   register: { success: '注册成功', registered: '已注册', total: '总共注册', done: '注册完成' },
   backfill_rt: { success: '补 RT 成功', registered: '已处理', total: '总共账号', done: '补 RT 完成' },
-  bind_2fa: { success: '绑定成功', registered: '已处理', total: '总共账号', done: '绑定 2FA 完成' },
+  bind_2fa: { success: '绑定成功', registered: '已处理', total: '总共账号', done: '2FA 任务已结束' },
+  rotate_2fa: { success: '换绑成功', registered: '已处理', total: '总共账号', done: '2FA 换绑任务已结束' },
+  chatgpt_login: { success: '登录成功', registered: '已处理', total: '总共账号', done: '登录任务已结束' },
+  team_invite: { success: '邀请已发送/确认', registered: '已处理', total: '邀请目标', done: 'Team 邀请任务已结束' },
   payment: { success: '支付成功', registered: '已处理', total: '总共账号', done: '支付任务完成' },
   inspection: { success: '巡检成功', registered: '已处理', total: '总共账号', done: '巡检完成' },
   sms_stock: { success: '接码账号补充成功', registered: '已尝试', total: '本轮尝试上限', done: '接码补库结束' },
   chatgpt_web_pool: { success: 'Web 池已确认可用', registered: '已尝试', total: '本任务尝试上限', done: 'Web 池检查结束（以任务结果为准）' },
   chatgpt_web_pool_register: { success: '邮箱注册成功', registered: '已尝试', total: '总共注册', done: 'Web 池邮箱注册子任务结束' },
+  ccfp_check: { success: '检测完成', registered: '已处理', total: '总共账号', done: 'CCFP 降智检测结束' },
 }
 
 type TaskTerminalStatus = 'idle' | 'done' | 'failed' | 'stopped'
@@ -83,6 +88,12 @@ function normalizeSummary(next: RegisterSummary): RegisterSummary {
 }
 
 function lineToneClass(line: string): string {
+  const batchSummary = line.match(/成功 (\d+) 个, 跳过 \d+ 个, 失败 (\d+) 个$/)
+  if (batchSummary) {
+    if (Number(batchSummary[2]) > 0) return 'log-line--danger'
+    if (Number(batchSummary[1]) > 0) return 'log-line--success'
+    return 'log-line--warning'
+  }
   if (line.includes('✓') || line.includes('成功')) return 'log-line--success'
   if (line.includes('✗') || line.includes('失败') || line.includes('错误')) return 'log-line--danger'
   if (line.includes('停止') || line.includes('跳过')) return 'log-line--warning'
@@ -101,7 +112,7 @@ export function TaskLogPanel(props: TaskLogPanelProps) {
   return <TaskLogContent key={props.taskId} {...props} />
 }
 
-function TaskLogContent({ taskId, onDone, kind = 'register', operation }: TaskLogPanelProps) {
+function TaskLogContent({ taskId, onDone, kind = 'register', operation, fitHeight }: TaskLogPanelProps) {
   const text = kind === 'payment'
     ? (operation === 'link'
       ? { success: '提链成功', registered: '已处理', total: '总共账号', done: '提链任务完成' }
@@ -478,7 +489,7 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation }: TaskLo
     quotaBlocked && terminalStatus !== 'idle'
       ? { text: '额度未知，本任务未继续注册', color: 'var(--warning)' }
       : terminalStatus === 'done'
-      ? { text: text.done, color: 'var(--success)' }
+      ? { text: text.done, color: kind === 'bind_2fa' || kind === 'rotate_2fa' ? 'var(--text-muted)' : 'var(--success)' }
       : terminalStatus === 'stopped'
         ? { text: '任务已停止', color: 'var(--warning)' }
         : terminalStatus === 'failed'
@@ -486,7 +497,11 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation }: TaskLo
           : null
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      ...(fitHeight ? { flex: 1, minHeight: 0 } : { height: '100%' }),
+    }}>
       <Space wrap style={{ marginBottom: 8 }}>
         <Tag className="log-stat log-stat--success" bordered={false}>{text.success}：{summary.success}</Tag>
         <Tag className="log-stat log-stat--info" bordered={false}>{text.registered}：{summary.registered}</Tag>
@@ -497,8 +512,8 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation }: TaskLo
         {terminalStatus === 'idle' ? '任务创建时间' : '历史任务'}：{createdLabel}；配置按创建时生效，不随当前表单变化。
         {taskSettings ? ` 本任务每轮 ${limitText(taskSettings.max_attempts_per_run)}，连续失败 ${limitText(taskSettings.max_consecutive_failures)}，每日 ${limitText(taskSettings.daily_registration_limit)}。` : ''}
       </Typography.Text> : null}
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-        <Space>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+        <Space wrap>
           <Button
             size="small"
             icon={<FastForwardOutlined />}
@@ -543,8 +558,8 @@ function TaskLogContent({ taskId, onDone, kind = 'register', operation }: TaskLo
           padding: '12px 14px',
           fontFamily: '"SFMono-Regular", Menlo, Consolas, monospace',
           fontSize: 12,
-          minHeight: 320,
-          maxHeight: '65vh',
+          minHeight: fitHeight ? 0 : 320,
+          maxHeight: fitHeight ? undefined : '65vh',
           userSelect: 'text',
           WebkitUserSelect: 'text',
           cursor: 'text',

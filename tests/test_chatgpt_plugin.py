@@ -2,9 +2,10 @@ import unittest
 from unittest import mock
 
 from core.base_mailbox import MailboxAccount
-from core.base_platform import AccountStatus, RegisterConfig
+from core.base_platform import Account, AccountStatus, RegisterConfig
 from platforms.chatgpt.plugin import ChatGPTPlatform
 from platforms.chatgpt.registration_engine import RegistrationResult
+from services.chatgpt_account_purpose import WEB_POOL_PURPOSE
 
 
 class _StubMailbox:
@@ -154,6 +155,94 @@ class ChatGPTPluginTests(unittest.TestCase):
         self.assertEqual(
             account.extra["chatgpt_registration_mode"], "access_token_only"
         )
+
+
+class ChatGPTWebPoolUploadGuardTests(unittest.TestCase):
+    def _web_account(self, **extra):
+        return Account(
+            platform="chatgpt",
+            email="web@example.com",
+            password="pw",
+            token="web-at",
+            extra={
+                "account_purpose": WEB_POOL_PURPOSE,
+                "chatgpt_web_only": True,
+                **extra,
+            },
+        )
+
+    def _platform(self):
+        return ChatGPTPlatform(config=RegisterConfig())
+
+    def test_sub2api_requires_refresh_token_for_web_pool_account(self):
+        with mock.patch(
+            "platforms.chatgpt.sub2api_upload.upload_to_sub2api"
+        ) as upload:
+            result = self._platform().execute_action(
+                "upload_sub2api", self._web_account(), {}
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("refresh_token", result["error"])
+        upload.assert_not_called()
+
+    def test_sub2api_allowed_after_refresh_token_backfill(self):
+        with mock.patch(
+            "platforms.chatgpt.sub2api_upload.upload_to_sub2api",
+            return_value=(True, "上传成功"),
+        ) as upload:
+            result = self._platform().execute_action(
+                "upload_sub2api", self._web_account(refresh_token="rt"), {}
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"], "上传成功")
+        upload.assert_called_once()
+
+    def test_cpa_still_blocked_for_web_pool_account_even_with_rt(self):
+        with mock.patch(
+            "platforms.chatgpt.cpa_upload.upload_to_cpa"
+        ) as upload:
+            result = self._platform().execute_action(
+                "upload_cpa", self._web_account(refresh_token="rt"), {}
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("CPA", result["error"])
+        upload.assert_not_called()
+
+    def test_probe_local_status_persists_refreshed_credentials(self):
+        account = Account(
+            platform="chatgpt",
+            email="demo@example.com",
+            password="pw",
+            token="old-at",
+            extra={"access_token": "old-at", "refresh_token": "old-rt"},
+        )
+
+        def fake_probe(source, proxy=None):
+            source.access_token = "new-at"
+            source.refresh_token = "new-rt"
+            source.extra["access_token"] = "new-at"
+            source.extra["refresh_token"] = "new-rt"
+            return {
+                "auth": {"state": "access_token_valid", "http_status": 200},
+                "subscription": {"plan": "team"},
+                "codex": {"state": "usable", "http_status": 200},
+            }
+
+        with mock.patch(
+            "platforms.chatgpt.status_probe.probe_local_chatgpt_status",
+            side_effect=fake_probe,
+        ):
+            result = self._platform().execute_action(
+                "probe_local_status", account, {}
+            )
+
+        patch = result["account_extra_patch"]
+        self.assertEqual(patch["access_token"], "new-at")
+        self.assertEqual(patch["refresh_token"], "new-rt")
+        self.assertIn("chatgpt_local", patch)
 
 
 if __name__ == "__main__":

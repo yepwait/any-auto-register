@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { App, Alert, Button, Card, Form, Input, InputNumber, Popconfirm, Select, Space, Switch, Table, Tag, Typography } from 'antd'
 import type { FormInstance } from 'antd'
+import { getMailImportSnapshot, type MailImportProviderType, type MailImportSnapshot, type MailImportSnapshotItem } from '@/api/mailImports'
+import MailPoolStats from '@/components/MailPoolStats'
+import { usePollingRequest } from '@/hooks/usePollingRequest'
 
 import { normalizeMailImportSource, useStoredMailImportSource, type MailImportSource } from '@/lib/mailImport'
 import { apiFetch } from '@/lib/utils'
 
-type MailImportProviderType = 'applemail' | 'microsoft'
 type MailImportSelectionType = MailImportSource
 
 interface MailImportPanelProps {
@@ -27,27 +29,6 @@ interface MailImportProviderDescriptor {
 interface MailImportDisplayProvider extends Omit<MailImportProviderDescriptor, 'type'> {
   type: MailImportSelectionType
   apiType: MailImportProviderType
-}
-
-interface MailImportSnapshotItem {
-  index: number
-  email: string
-  mailbox: string
-  enabled?: boolean | null
-  status?: string
-  has_oauth?: boolean | null
-  account_type?: 'microsoft_oauth' | 'mailapi_url' | null
-}
-
-interface MailImportSnapshot {
-  type: MailImportProviderType
-  label: string
-  count: number
-  items: MailImportSnapshotItem[]
-  truncated: boolean
-  filename: string
-  path: string
-  pool_dir: string
 }
 
 interface MailImportSummary {
@@ -140,33 +121,6 @@ function buildDisplayProviders(providers: MailImportProviderDescriptor[]) {
   return items
 }
 
-function matchesSelectionType(
-  selectionType: MailImportSelectionType,
-  email: string,
-  accountType?: string | null,
-) {
-  const domain = String(email.split('@')[1] || '').trim().toLowerCase()
-  const normalizedType = String(accountType || 'microsoft_oauth').trim().toLowerCase()
-  if (selectionType === 'mailapi') return normalizedType === 'mailapi_url'
-  if (selectionType === 'hotmail') return normalizedType !== 'mailapi_url' && domain.includes('hotmail')
-  if (selectionType === 'outlook') return normalizedType !== 'mailapi_url' && domain.includes('outlook')
-  return true
-}
-
-function filterSnapshotBySelection(
-  snapshot: MailImportSnapshot | null,
-  selectionType: MailImportSelectionType,
-) {
-  if (!snapshot || selectionType === 'applemail' || snapshot.type !== 'microsoft') {
-    return snapshot
-  }
-
-  return {
-    ...snapshot,
-    items: snapshot.items.filter((item) => matchesSelectionType(selectionType, item.email, item.account_type)),
-  }
-}
-
 function buildImportSuccessMessage(result: MailImportResult) {
   if (result.type === 'applemail') {
     const fileLabel = result.snapshot.filename ? `，已绑定 ${result.snapshot.filename}` : ''
@@ -190,16 +144,17 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
   const watchedPoolFile = String(Form.useWatch('applemail_pool_file', form) || '')
 
   const [providers, setProviders] = useState<MailImportDisplayProvider[]>([])
-  const [selectedType, setSelectedType] = useState<MailImportSelectionType>('outlook')
+  const [fallbackType, setFallbackType] = useState<MailImportSelectionType>('outlook')
   const [content, setContent] = useState('')
   const [filename, setFilename] = useState('')
   const [importing, setImporting] = useState(false)
   const [deletingEmail, setDeletingEmail] = useState('')
   const [batchDeleting, setBatchDeleting] = useState(false)
-  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
-  const [loadingProviders, setLoadingProviders] = useState(false)
-  const [loadingSnapshot, setLoadingSnapshot] = useState(false)
-  const [rawSnapshot, setRawSnapshot] = useState<MailImportSnapshot | null>(null)
+  const [selectedRows, setSelectedRows] = useState<{ scope: string; keys: React.Key[] }>({ scope: '', keys: [] })
+  const [loadingProviders, setLoadingProviders] = useState(true)
+  const [snapshotRevision, setSnapshotRevision] = useState(0)
+  const [snapshotResult, setSnapshotResult] = useState<{ scope: string; snapshot: MailImportSnapshot; revision: number } | null>(null)
+  const [snapshotFailure, setSnapshotFailure] = useState<{ scope: string; message: string } | null>(null)
   const [result, setResult] = useState<MailImportResult | null>(null)
   const [aliasSplitEnabled, setAliasSplitEnabled] = useState(false)
   const [aliasSplitCount, setAliasSplitCount] = useState(5)
@@ -209,17 +164,39 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
     () => new Map(providers.map((provider) => [provider.type, provider])),
     [providers],
   )
+  const preferredImportType = resolvePreferredImportType(currentMailProvider, storedMailImportSource)
+  const selectedType = preferredImportType ?? fallbackType
   const selectedProvider = providerMap.get(selectedType) ?? null
   const selectedApiType = selectedProvider?.apiType ?? toImportApiType(selectedType)
   const supportsAliasSplit = selectedApiType === 'microsoft'
-  const preferredImportType = useMemo(
-    () => resolvePreferredImportType(currentMailProvider, storedMailImportSource),
-    [storedMailImportSource, currentMailProvider],
-  )
-  const snapshot = useMemo(
-    () => filterSnapshotBySelection(rawSnapshot, selectedType),
-    [rawSnapshot, selectedType],
-  )
+  const snapshotScope = JSON.stringify([selectedType, watchedPoolDir, watchedPoolFile])
+  const selectedRowKeys = selectedRows.scope === snapshotScope ? selectedRows.keys : []
+  const setSelectedRowKeys = (keys: React.Key[]) => setSelectedRows({ scope: snapshotScope, keys })
+  const requestSnapshot = useCallback(async (signal: AbortSignal) => ({
+    snapshot: await getMailImportSnapshot({
+      type: toImportApiType(selectedType),
+      source: selectedType,
+      poolDir: selectedType === 'applemail' ? watchedPoolDir : undefined,
+      poolFile: selectedType === 'applemail' ? watchedPoolFile : undefined,
+      signal,
+    }),
+    revision: snapshotRevision,
+  }), [selectedType, watchedPoolDir, watchedPoolFile, snapshotRevision])
+  const { loading: loadingSnapshot, refresh: refreshSnapshot } = usePollingRequest({
+    request: requestSnapshot,
+    intervalMs: 10_000,
+    onSuccess: result => {
+      setSnapshotResult({ scope: snapshotScope, ...result })
+      setSnapshotFailure(null)
+    },
+    onError: error => {
+      setSnapshotFailure({ scope: snapshotScope, message: error instanceof Error ? error.message : '读取邮箱池失败，请稍后刷新。' })
+    },
+  })
+  const snapshotError = snapshotFailure?.scope === snapshotScope ? snapshotFailure.message : ''
+  const snapshot = snapshotResult?.scope === snapshotScope && snapshotResult.revision === snapshotRevision && !snapshotError ? snapshotResult.snapshot : null
+  // 写操作后取消旧轮询并重新读取，避免复用写入前已在途的旧快照。
+  const invalidateSnapshot = () => setSnapshotRevision(revision => revision + 1)
   const tableData = useMemo(
     () => (snapshot?.items || []).map((item) => ({
       ...item,
@@ -245,68 +222,19 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
     }
   }
 
-  const loadProviders = async () => {
-    setLoadingProviders(true)
-    try {
-      const data = await apiFetch('/mail-imports/providers') as { items?: MailImportProviderDescriptor[] }
+  useEffect(() => {
+    const controller = new AbortController()
+    void apiFetch('/mail-imports/providers', { signal: controller.signal }).then((data: { items?: MailImportProviderDescriptor[] }) => {
+      if (controller.signal.aborted) return
       const items = Array.isArray(data.items) ? data.items.filter((item) => isSupportedImportType(item.type)) : []
-      const displayProviders = buildDisplayProviders(items)
-      setProviders(displayProviders)
-
-      const available = new Set(displayProviders.map((item) => item.type))
-      setSelectedType((current) => {
-        if (preferredImportType && available.has(preferredImportType)) return preferredImportType
-        if (available.has(current)) return current
-        return displayProviders[0]?.type ?? current
-      })
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : '加载邮箱导入配置失败'
-      message.error(detail)
-    } finally {
-      setLoadingProviders(false)
-    }
-  }
-
-  const loadSnapshot = async (providerType: MailImportSelectionType) => {
-    setLoadingSnapshot(true)
-    try {
-      const apiType = toImportApiType(providerType)
-      const params = new URLSearchParams({ type: apiType })
-      if (apiType === 'applemail') {
-        if (watchedPoolDir.trim()) {
-          params.set('pool_dir', watchedPoolDir.trim())
-        }
-        if (watchedPoolFile.trim()) {
-          params.set('pool_file', watchedPoolFile.trim())
-        }
-      }
-      const nextSnapshot = await apiFetch(`/mail-imports/snapshot?${params.toString()}`) as MailImportSnapshot
-      setRawSnapshot(nextSnapshot)
-    } catch {
-      setRawSnapshot(null)
-    } finally {
-      setLoadingSnapshot(false)
-    }
-  }
-
-  useEffect(() => {
-    void loadProviders()
-  }, [])
-
-  useEffect(() => {
-    if (preferredImportType && providerMap.has(preferredImportType)) {
-      setSelectedType(preferredImportType)
-    }
-  }, [preferredImportType, providerMap])
-
-  useEffect(() => {
-    if (!selectedProvider) return
-    void loadSnapshot(selectedType)
-  }, [selectedProvider, selectedType, watchedPoolDir, watchedPoolFile])
-
-  useEffect(() => {
-    setSelectedRowKeys([])
-  }, [selectedType, rawSnapshot])
+      setProviders(buildDisplayProviders(items))
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) message.error(error instanceof Error ? error.message : '加载邮箱导入配置失败')
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingProviders(false)
+    })
+    return () => controller.abort()
+  }, [message])
 
   const handleImport = async () => {
     const payload = content.trim()
@@ -340,7 +268,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
       }) as MailImportResult
 
       setResult(response)
-      setRawSnapshot(response.snapshot)
+      invalidateSnapshot()
       setContent('')
       setFilename('')
 
@@ -370,7 +298,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
   }
 
   const handleTypeChange = (value: MailImportSelectionType) => {
-    setSelectedType(value)
+    setFallbackType(value)
     form.setFieldsValue({
       mail_provider: 'mail_import',
       mail_import_source: value,
@@ -402,7 +330,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
       }) as MailImportResult
 
       setResult(response)
-      setRawSnapshot(response.snapshot)
+      invalidateSnapshot()
       setSelectedRowKeys([])
       message.success(`已删除 ${email}`)
     } catch (error) {
@@ -447,7 +375,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
       }) as MailImportResult
 
       setResult(response)
-      setRawSnapshot(response.snapshot)
+      invalidateSnapshot()
       setSelectedRowKeys([])
       message.success(`批量删除完成：成功 ${response.summary.success} / 失败 ${response.summary.failed}`)
     } catch (error) {
@@ -482,7 +410,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
           }) as MailImportResult
 
           setResult(response)
-          setRawSnapshot(response.snapshot)
+          invalidateSnapshot()
           success += 1
         } catch (singleError) {
           failed += 1
@@ -506,7 +434,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
     }
   }
 
-  const columns = useMemo(() => {
+  const columns = (() => {
     const baseColumns = [
       {
         title: '#',
@@ -553,8 +481,8 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
               used: { color: 'blue', text: '已使用' },
               failed: { color: 'red', text: '失败' },
             }
-            const item = labels[String(value || 'available')] || labels.available
-            return <Tag color={item.color}>{item.text}</Tag>
+            const item = labels[String(value || 'available')]
+            return <Tag color={item?.color || 'default'}>{item?.text || `其他状态（${value}）`}</Tag>
           },
         } as never,
         {
@@ -605,7 +533,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
     } as never)
 
     return baseColumns
-  }, [deletingEmail, selectedType, tableData])
+  })()
 
   return (
     <Card
@@ -615,6 +543,7 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
           value={selectedType}
           onChange={handleTypeChange}
           loading={loadingProviders}
+          disabled={importing || batchDeleting || Boolean(deletingEmail)}
           style={{ width: 240 }}
           options={providers.map((provider) => ({
             label: provider.label,
@@ -631,6 +560,12 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
         {selectedProvider?.helper_text ? (
           <Typography.Text type="secondary">{selectedProvider.helper_text}</Typography.Text>
         ) : null}
+
+        <MailPoolStats
+          snapshot={snapshot}
+          loading={loadingSnapshot || (!snapshot && !snapshotError)}
+          error={snapshotError}
+        />
 
         {selectedProvider?.supports_filename ? (
           <Form.Item label={selectedProvider.filename_label || '文件名'} style={{ marginBottom: 0 }}>
@@ -697,8 +632,8 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
             清空
           </Button>
           <Space>
-            <Button onClick={() => void loadSnapshot(selectedType)} loading={loadingSnapshot}>
-              刷新预览
+            <Button onClick={() => void refreshSnapshot()} loading={loadingSnapshot}>
+              刷新统计与预览
             </Button>
             <Button type="primary" onClick={handleImport} loading={importing}>
               确认导入
@@ -719,9 +654,9 @@ export default function MailImportPanel({ form }: MailImportPanelProps) {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Tag color="blue">
-            {selectedType === 'applemail'
-              ? `已导入: ${snapshot?.count || 0} 个邮箱`
-              : `当前预览匹配: ${snapshot?.items.length || 0}${rawSnapshot?.truncated ? ` / 总池 ${rawSnapshot?.count || 0}` : ''}`}
+            {snapshot && !snapshot.error
+              ? `当前预览: ${snapshot.items.length} / ${snapshot.count} 条`
+              : '当前预览不可用'}
           </Tag>
           {selectedType === 'applemail' && snapshot?.filename ? (
             <Typography.Text type="secondary">当前文件: {snapshot.filename}</Typography.Text>

@@ -56,6 +56,7 @@ def sync_account(account) -> list[dict[str, Any]]:
         a.id_token = _pick_text(extra, "id_token", "idToken")
         a.session_token = _pick_text(extra, "session_token", "sessionToken")
         a.client_id = _pick_text(extra, "client_id", "clientId", default="app_EMoamEEZ73f0CkXaXp7hrann")
+        a.extra = extra
         return a
 
     if platform == "chatgpt":

@@ -1,4 +1,5 @@
 """巡检恢复：只模拟网络与补 RT，验证真实的落库和最终上传门禁。"""
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -33,12 +34,13 @@ def inspection(monkeypatch):
     backfill = Mock(return_value=BackfillResult(success=True, refresh_token="new-rt", access_token="new-at", strategy="login"))
     monkeypatch.setattr("services.chatgpt_rt_backfill.backfill_account_data", backfill)
 
-    def run(**settings):
+    def run(ccfp_batch=None, **settings):
         return service.inspect_account(
             account_id=account_id,
             fields={"email": "recover@example.invalid", "password": "pw", "token": "old", "extra": {"refresh_token": "old-rt"}},
             settings=service.InspectionSettings(chat2api_enabled=True, **settings),
             proxy=None, log_fn=lambda _message: None,
+            ccfp_batch=ccfp_batch,
         )
     return run, upload, backfill
 
@@ -79,6 +81,44 @@ def test_disabled_recovery_does_not_trigger_backfill(monkeypatch, inspection):
     assert run(backfill_rt_enabled=False).outcome == AttemptOutcome.FAILED
     backfill.assert_not_called()
     upload.assert_not_called()
+
+
+def test_ccfp_runs_only_when_switched_on(monkeypatch, inspection):
+    run, upload, _ = inspection
+    monkeypatch.setattr(status_probe, "probe_local_chatgpt_status", Mock(return_value=probe()))
+    check = Mock(
+        return_value=SimpleNamespace(
+            status="checked",
+            error="",
+            verdict="degraded",
+            score=20,
+            answered=12,
+            tasks=12,
+        )
+    )
+    apply = Mock(return_value="degraded")
+    monkeypatch.setattr("services.ccfingerprint_check.check_account", check)
+    monkeypatch.setattr("services.ccfingerprint_check.apply_result_to_account", apply)
+    batch = SimpleNamespace(
+        model="gpt-5.5",
+        level="quick",
+        seed=42,
+        sheet_text="sheet",
+        task_count=12,
+        auto_mark_questionable=False,
+        min_answered_ratio=0.5,
+        timeout_seconds=300,
+        max_output_tokens=12000,
+        reasoning_effort="medium",
+    )
+
+    assert run(ccfp_enabled=True).outcome == AttemptOutcome.SUCCESS
+    check.assert_not_called()
+
+    assert run(ccfp_enabled=True, ccfp_batch=batch).outcome == AttemptOutcome.SUCCESS
+    check.assert_called_once()
+    apply.assert_called_once()
+    upload.assert_called()
 
 
 def test_explicit_deactivation_never_retries_or_logs_in(monkeypatch, inspection):

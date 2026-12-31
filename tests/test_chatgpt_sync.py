@@ -1,6 +1,8 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
+from api.chatgpt import _persist_local_probe
 from core.db import AccountModel
 from services.chatgpt_sync import backfill_chatgpt_account_to_cpa, build_chatgpt_sync_account
 
@@ -30,6 +32,33 @@ class ChatGPTBackfillTests(unittest.TestCase):
         sync_account = build_chatgpt_sync_account(account)
 
         self.assertEqual(sync_account.user_id, "acct-123")
+
+    def test_persist_local_probe_merges_refreshed_credentials(self):
+        account = self._make_account()
+        account.set_extra(
+            {"access_token": "old-at", "refresh_token": "old-rt"}
+        )
+        source = SimpleNamespace(
+            access_token="new-at",
+            refresh_token="new-rt",
+            id_token="",
+            session_token="",
+            client_id="",
+            cookies="",
+            extra={"access_token": "new-at", "refresh_token": "new-rt"},
+        )
+
+        _persist_local_probe(
+            account,
+            {"auth": {"state": "access_token_valid", "http_status": 200}},
+            None,
+            credential_source=source,
+        )
+
+        extra = account.get_extra()
+        self.assertEqual(extra["access_token"], "new-at")
+        self.assertEqual(extra["refresh_token"], "new-rt")
+        self.assertEqual(account.token, "new-at")
 
     def test_backfill_skips_when_remote_auth_exists(self):
         account = self._make_account()

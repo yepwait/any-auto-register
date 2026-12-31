@@ -2,7 +2,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from copy import deepcopy
 from datetime import datetime, timezone
 from core.db import TaskLog, TaskRunModel, TaskRunLogModel, engine
@@ -10,6 +10,7 @@ from sqlalchemy import func, case, delete
 from collections import deque
 from contextlib import ExitStack
 import os
+import re
 from core.resource_limits import account_slot, bounded_as_completed, task_worker_count
 from core.task_runtime import (
     AttemptOutcome,
@@ -114,6 +115,9 @@ class BackfillRtTaskRequest(BaseModel):
     status: str = ""
     plus_status: str = ""
     sms_verified: str = ""
+    two_factor_status: str = ""
+    quality_status: str = ""
+    cleanup_status: str = ""
     only_missing_rt: bool = True
     allow_login: bool = True
     concurrency: int = Field(default=1, ge=1, le=20)
@@ -134,10 +138,70 @@ class Bind2faTaskRequest(BaseModel):
     status: str = ""
     plus_status: str = ""
     sms_verified: str = ""
+    two_factor_status: str = ""
+    quality_status: str = ""
+    cleanup_status: str = ""
     only_missing_2fa: bool = True
+    replace_existing: bool = False
     allow_login: bool = True
     concurrency: int = Field(default=1, ge=1, le=20)
     delay_seconds: float = Field(default=5, ge=0, le=3600, allow_inf_nan=False)
+    proxy: Optional[str] = None
+
+
+class CcfpCheckTaskRequest(BaseModel):
+    """用 ccfingerprint 逐账号做降智检测，可选自动写质量标记。"""
+
+    account_ids: list[int] = Field(default_factory=list)
+    all_filtered: bool = False
+    email: str = ""
+    status: str = ""
+    plus_status: str = ""
+    sms_verified: str = ""
+    two_factor_status: str = ""
+    quality_status: str = ""
+    cleanup_status: str = ""
+    model: str = "gpt-5.5"
+    level: str = "quick"
+    concurrency: int = Field(default=1, ge=1, le=4)
+    delay_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
+    proxy: Optional[str] = None
+    auto_mark_questionable: bool = False
+
+
+class ChatGPTLoginTaskRequest(BaseModel):
+    """用邮箱 + 密码 + TOTP 登录已有 ChatGPT 账号并回填凭证。"""
+
+    account_ids: list[int] = Field(default_factory=list)
+    all_filtered: bool = False
+    email: str = ""
+    status: str = ""
+    plus_status: str = ""
+    sms_verified: str = ""
+    two_factor_status: str = ""
+    quality_status: str = ""
+    cleanup_status: str = ""
+    only_missing_login: bool = True
+    concurrency: int = Field(default=1, ge=1, le=20)
+    delay_seconds: float = Field(default=5, ge=0, le=3600, allow_inf_nan=False)
+    proxy: Optional[str] = None
+
+
+class TeamInviteTaskRequest(BaseModel):
+    """Invite pool accounts or arbitrary email addresses into an active Team."""
+
+    admin_account_id: int = Field(gt=0)
+    workspace_id: str = Field(min_length=1)
+    account_ids: list[int] = Field(default_factory=list, max_length=1000)
+    emails: list[str] = Field(default_factory=list, max_length=1000)
+    role: str = "standard-user"
+    seat_type: str = "default"
+    resend_emails: bool = True
+    login_missing_credentials: bool = True
+    force_login_members: bool = False
+    accept_only: bool = False
+    accept_attempts: int = Field(default=3, ge=1, le=10)
+    accept_delay_seconds: float = Field(default=2, ge=0, le=60, allow_inf_nan=False)
     proxy: Optional[str] = None
 
 
@@ -659,7 +723,7 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
     from core.registry import get
     from core.base_platform import RegisterConfig
     from core.db import save_account
-    from core.base_mailbox import create_mailbox
+    from core.base_mailbox import OutlookMailbox, create_mailbox
     from core.proxy_utils import normalize_proxy_url
 
     if task_control is not None:
@@ -698,10 +762,13 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
         web_only = req.platform == "chatgpt" and str(req.extra.get("chatgpt_web_only", "")).lower() in {"1", "true"}
         _base_extra["chatgpt_web_only"] = "1" if web_only else "0"
         if web_only:
+            bind_2fa = req.extra.get("chatgpt_bind_2fa", "1")
+            if bind_2fa is None or str(bind_2fa).strip() == "":
+                bind_2fa = "1"
             _base_extra.update({
                 "chatgpt_register_flow": "email",
                 "chatgpt_registration_mode": "access_token_only",
-                "chatgpt_bind_2fa": "0",
+                "chatgpt_bind_2fa": bind_2fa,
                 "chatgpt_require_rt_ready": "0",
                 "chatgpt_require_sms_verified": "0",
                 "sms_enabled": "0",
@@ -955,14 +1022,16 @@ def _run_register(task_id: str, req: RegisterTaskRequest, *, task_control=None):
                     email=current_email,
                 )
             finally:
-                # 备注：注册失败/跳过时归还已领取邮箱，避免凭据无故从池子消失。
-                if not attempt_succeeded and _mailbox is not None:
-                    recycled = getattr(_mailbox, "_last_account", None)
-                    if recycled is not None:
-                        try:
-                            _mailbox.requeue_account(recycled)
-                        except Exception as recycle_error:
-                            _log(task_id, f"[WARN] 邮箱回收失败: {recycle_error}")
+                reserved = getattr(_mailbox, "_last_account", None)
+                if reserved is not None:
+                    try:
+                        # Outlook 在下一轮取号前隔离已确认的授权过期；其余失败/跳过照常回池。
+                        if isinstance(_mailbox, OutlookMailbox):
+                            _mailbox.finalize_account_attempt(reserved, succeeded=attempt_succeeded)
+                        elif not attempt_succeeded:
+                            _mailbox.requeue_account(reserved)
+                    except Exception as recycle_error:
+                        _log(task_id, f"[WARN] 邮箱回收失败: {recycle_error}")
                 resources.close()
                 control.finish_attempt(attempt_id)
 
@@ -1209,6 +1278,30 @@ def _run_account_batch_task(
     _task_store.cleanup()
 
 
+def _probe_after_backfill(account_id: int, proxy: Optional[str], control, attempt_id: int) -> None:
+    from core.db import AccountModel
+    from platforms.chatgpt.status_probe import probe_local_chatgpt_status
+    from services.chatgpt_sync import build_chatgpt_sync_account, update_account_model_local_probe
+
+    with Session(engine) as session:
+        account = session.get(AccountModel, account_id)
+        if account is None:
+            raise LookupError("账号不存在")
+        snapshot = build_chatgpt_sync_account(account)
+        credentials = (snapshot.access_token, snapshot.refresh_token)
+
+    control.checkpoint(attempt_id=attempt_id)
+    probe = probe_local_chatgpt_status(snapshot, proxy=proxy)
+    with Session(engine) as session:
+        account = session.get(AccountModel, account_id)
+        if account is None:
+            raise LookupError("账号不存在")
+        current = build_chatgpt_sync_account(account)
+        if (current.access_token, current.refresh_token) != credentials:
+            raise RuntimeError("测活期间凭证已变更")
+        update_account_model_local_probe(account, probe, session=session, credential_source=snapshot)
+
+
 def _run_backfill_rt(task_id: str, account_ids: list[int], req: BackfillRtTaskRequest):
     """批量补 RT。逐号跑，可停可跳，进度和日志复用注册任务那套。"""
     from core.config_store import config_store
@@ -1237,10 +1330,18 @@ def _run_backfill_rt(task_id: str, account_ids: list[int], req: BackfillRtTaskRe
 
             with Session(engine) as s:
                 account = s.get(AccountModel, account_id)
-                if account is not None:
-                    apply_backfill_result(account, result, session=s, commit=True)
+                if account is None:
+                    return AttemptResult.failed(f"账号 #{account_id} 不存在，无法保存补 RT 结果")
+                apply_backfill_result(account, result, session=s, commit=True)
 
             if result.success:
+                if not result.account_deleted:
+                    try:
+                        _probe_after_backfill(account_id, proxy, control, attempt_id)
+                    except (SkipCurrentAttemptRequested, StopTaskRequested):
+                        _log(task_id, f"账号 #{account_id} 已保存补 RT 结果，跳过后置测活")
+                    except Exception as exc:
+                        _log(task_id, f"[WARN] 账号 #{account_id} 补 RT 后测活失败: {type(exc).__name__}")
                 _log(task_id, f"[OK] {email} {result.summary()}")
                 _save_task_log("chatgpt", email, "success", detail={"action": "backfill_rt"})
                 return AttemptResult.success()
@@ -1266,6 +1367,161 @@ def _run_backfill_rt(task_id: str, account_ids: list[int], req: BackfillRtTaskRe
     )
 
 
+def _run_ccfp_check(task_id: str, account_ids: list[int], req: CcfpCheckTaskRequest):
+    """逐账号跑 ccfingerprint 题单，成功评分后才按结论写降智/正常标记。"""
+    from core.config_store import config_store
+    from core.db import AccountModel
+    from services import ccfingerprint_check as ccfp
+
+    seed = ccfp.new_seed()
+    try:
+        sheet = ccfp.build_sheet(seed, req.level)
+    except ccfp.CcfpError as exc:
+        _log(task_id, f"[FAIL] 生成 ccfingerprint 题单失败: {exc}")
+        _task_store.finish(
+            task_id,
+            status="failed",
+            success=0,
+            registered=len(account_ids),
+            skipped=0,
+            errors=[str(exc)],
+            error=str(exc),
+        )
+        _persist_task_snapshot(task_id)
+        return
+
+    sheet_text = str(sheet.get("text") or "")
+    task_count = int(sheet.get("tasks") or 0)
+    if not sheet_text or task_count <= 0:
+        _log(task_id, "[FAIL] ccfingerprint 题单为空")
+        _task_store.finish(
+            task_id,
+            status="failed",
+            success=0,
+            registered=len(account_ids),
+            skipped=0,
+            errors=["题单为空"],
+            error="题单为空",
+        )
+        _persist_task_snapshot(task_id)
+        return
+
+    config = config_store.get_all() or {}
+    min_answered_ratio = 0.5
+    try:
+        min_answered_ratio = float(config.get("ccfp_min_answered_ratio") or 0.5)
+    except (TypeError, ValueError):
+        pass
+    min_answered_ratio = max(0.1, min(1.0, min_answered_ratio))
+    timeout_seconds = 300
+    try:
+        timeout_seconds = int(config.get("ccfp_timeout_seconds") or 300)
+    except (TypeError, ValueError):
+        pass
+    timeout_seconds = max(60, min(1800, timeout_seconds))
+    max_output_tokens = 12000
+    try:
+        max_output_tokens = int(config.get("ccfp_max_output_tokens") or 12000)
+    except (TypeError, ValueError):
+        pass
+    max_output_tokens = max(512, min(64000, max_output_tokens))
+    reasoning_effort = str(config.get("ccfp_reasoning_effort") or "medium").strip()
+
+    _log(task_id, f"ccfingerprint 题单: seed={seed}, level={req.level}, {task_count} 题, model={req.model}")
+
+    def _handle(*, account_id, fields, proxy, control, attempt_id) -> AttemptResult:
+        from services.account_locks import get_account_lock
+
+        with get_account_lock(account_id):
+            control.checkpoint(attempt_id=attempt_id)
+            result = ccfp.check_account(
+                account_id=account_id,
+                email=fields["email"],
+                user_id=fields.get("user_id", ""),
+                token=fields.get("token", ""),
+                extra=fields.get("extra") or {},
+                proxy=proxy,
+                model=req.model,
+                level=req.level,
+                seed=seed,
+                sheet_text=sheet_text,
+                task_count=task_count,
+                auto_mark_questionable=req.auto_mark_questionable,
+                min_answered_ratio=min_answered_ratio,
+                timeout_seconds=timeout_seconds,
+                max_output_tokens=max_output_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+
+            final_mark = ""
+            with Session(engine) as s:
+                account = s.get(AccountModel, account_id)
+                if account is not None:
+                    final_mark = ccfp.apply_result_to_account(account, result)
+                    s.add(account)
+                    s.commit()
+
+            if result.status == "rate_limited":
+                _log(
+                    task_id,
+                    f"[限流] {fields['email']} {result.error} "
+                    f"标记={final_mark or '未写入'}",
+                )
+                _save_task_log(
+                    "chatgpt",
+                    fields["email"],
+                    "skipped",
+                    error=result.error,
+                    detail={
+                        "action": "ccfp_check",
+                        "rate_limited": True,
+                        "mark": final_mark,
+                    },
+                )
+                return AttemptResult.skipped(f"{fields['email']}: {result.error}")
+
+            if result.status == "error":
+                _log(task_id, f"[FAIL] {fields['email']} {result.error}")
+                _save_task_log(
+                    "chatgpt",
+                    fields["email"],
+                    "failed",
+                    error=result.error,
+                    detail={"action": "ccfp_check", "verdict": result.verdict, "score": result.score},
+                )
+                return AttemptResult.failed(f"{fields['email']}: {result.error}")
+
+            score_text = "-" if result.score is None else f"{result.score:g}"
+            _log(
+                task_id,
+                f"[OK] {fields['email']} {result.verdict or 'unknown'} "
+                f"score={score_text} 答案={result.answered}/{result.tasks} "
+                f"标记={final_mark or '不变'}",
+            )
+            _save_task_log(
+                "chatgpt",
+                fields["email"],
+                "success",
+                detail={
+                    "action": "ccfp_check",
+                    "verdict": result.verdict,
+                    "score": result.score,
+                    "mark": final_mark,
+                },
+            )
+            return AttemptResult.success()
+
+    _run_account_batch_task(
+        task_id,
+        account_ids,
+        label="CCFP 降智检测",
+        concurrency=req.concurrency,
+        delay_seconds=req.delay_seconds,
+        proxy=req.proxy,
+        handle_account=_handle,
+    )
+
+
 def _run_bind_2fa(task_id: str, account_ids: list[int], req: Bind2faTaskRequest):
     """批量绑 2FA。和补 RT 同一套调度，区别只在每个号跑什么。"""
     from core.config_store import config_store
@@ -1275,56 +1531,400 @@ def _run_bind_2fa(task_id: str, account_ids: list[int], req: Bind2faTaskRequest)
     base_config = config_store.get_all() or {}
 
     def _handle(*, account_id, fields, proxy, control, attempt_id) -> AttemptResult:
-        email = fields["email"]
-        result = bind_account_two_factor(
-            email=email,
-            password=fields["password"],
-            extra=fields["extra"],
-            token=fields["token"],
-            config=base_config,
-            proxy=proxy,
-            allow_login=req.allow_login,
-            log_fn=lambda msg: _log(task_id, f"  {msg}"),
-            task_control=control,
-            attempt_id=attempt_id,
+        from services.account_locks import get_account_lock
+
+        with get_account_lock(account_id):
+            email = fields["email"]
+            result = bind_account_two_factor(
+                email=email,
+                password=fields["password"],
+                extra=fields["extra"],
+                token=fields["token"],
+                config=base_config,
+                proxy=proxy,
+                allow_login=req.allow_login,
+                log_fn=lambda msg: _log(task_id, f"  {msg}"),
+                task_control=control,
+                attempt_id=attempt_id,
+                replace_existing=req.replace_existing,
+            )
+
+            with Session(engine) as s:
+                account = s.get(AccountModel, account_id)
+                if account is not None:
+                    apply_two_factor_result(
+                        account,
+                        result,
+                        session=s,
+                        commit=True,
+                        replace_existing=req.replace_existing,
+                    )
+
+        action = "rotate_2fa" if req.replace_existing else "bind_2fa"
+        summary = (
+            "2FA 换绑成功"
+            if req.replace_existing and result.ok
+            else result.summary()
         )
 
-        with Session(engine) as s:
-            account = s.get(AccountModel, account_id)
-            if account is not None:
-                apply_two_factor_result(account, result, session=s, commit=True)
-
         if result.ok:
-            _log(task_id, f"[OK] {email} {result.summary()}")
-            # 密钥只下发这一次，任务日志是用户当场导入验证器的唯一途径
-            if result.secret:
-                _log(task_id, f"  TOTP 密钥: {result.secret}")
-            _save_task_log("chatgpt", email, "success", detail={"action": "bind_2fa"})
+            _log(task_id, f"[OK] {email} {summary}")
+            if result.secret and account is not None:
+                _log(task_id, "  TOTP 密钥已保存，可在账号详情查看")
+            _save_task_log("chatgpt", email, "success", detail={"action": action})
             return AttemptResult.success()
 
         if result.already_bound:
-            _log(task_id, f"[SKIP] {email} {result.summary()}")
-            return AttemptResult.skipped(f"{email}: {result.summary()}")
+            _log(task_id, f"[SKIP] {email} {summary}")
+            return AttemptResult.skipped(f"{email}: {summary}")
 
-        _log(task_id, f"[FAIL] {email} {result.summary()}")
+        if req.replace_existing and result.secret:
+            _log(task_id, "  新 TOTP 候选密钥已单独保存，旧密钥未被覆盖，请在账号详情核对")
+        _log(task_id, f"[FAIL] {email} {summary}")
         _save_task_log(
             "chatgpt",
             email,
             "failed",
-            error=result.summary(),
-            detail={"action": "bind_2fa"},
+            error=summary,
+            detail={"action": action},
         )
-        return AttemptResult.failed(f"{email}: {result.summary()}")
+        return AttemptResult.failed(f"{email}: {summary}")
 
     _run_account_batch_task(
         task_id,
         account_ids,
-        label="绑 2FA",
+        label="换绑 2FA" if req.replace_existing else "绑 2FA",
         concurrency=req.concurrency,
         delay_seconds=req.delay_seconds,
         proxy=req.proxy,
         handle_account=_handle,
     )
+
+
+def _run_chatgpt_login(
+    task_id: str, account_ids: list[int], req: ChatGPTLoginTaskRequest
+):
+    """批量登录已有账号，把 AT / RT / Session 写回账号表。"""
+    from core.config_store import config_store
+    from core.db import AccountModel
+    from services.chatgpt_login import apply_login_result, login_account
+
+    base_config = config_store.get_all() or {}
+
+    def _handle(*, account_id, fields, proxy, control, attempt_id) -> AttemptResult:
+        from services.account_locks import get_account_lock
+
+        with get_account_lock(account_id):
+            email = fields["email"]
+            result = login_account(
+                email=email,
+                password=fields["password"],
+                extra=fields["extra"],
+                config=base_config,
+                proxy=proxy,
+                log_fn=lambda msg: _log(task_id, f"  {msg}"),
+                task_control=control,
+                attempt_id=attempt_id,
+            )
+
+            with Session(engine) as s:
+                account = s.get(AccountModel, account_id)
+                if account is not None:
+                    apply_login_result(account, result, session=s, commit=True)
+
+            if result.success:
+                _log(task_id, f"[OK] {email} {result.summary()}")
+                _save_task_log("chatgpt", email, "success", detail={"action": "login"})
+                return AttemptResult.success()
+
+            _log(task_id, f"[FAIL] {email} {result.summary()}")
+            _save_task_log(
+                "chatgpt",
+                email,
+                "failed",
+                error=result.summary(),
+                detail={"action": "login"},
+            )
+            return AttemptResult.failed(f"{email}: {result.summary()}")
+
+    _run_account_batch_task(
+        task_id,
+        account_ids,
+        label="登录",
+        concurrency=req.concurrency,
+        delay_seconds=req.delay_seconds,
+        proxy=req.proxy,
+        handle_account=_handle,
+    )
+
+
+def _run_team_invite(task_id: str, req: TeamInviteTaskRequest):
+    from core.config_store import config_store
+    from core.db import AccountModel
+    from core.proxy_pool import proxy_pool
+    from core.proxy_utils import normalize_proxy_url
+    from services.account_locks import get_account_lock
+    from services.chatgpt_login import apply_login_result, login_account
+    from services.chatgpt_team import (
+        invite_external_team_members,
+        invite_team_members,
+        refresh_team_workspace_snapshot,
+        resolve_team_workspace,
+        team_login_sources,
+    )
+
+    control = _task_store.control_for(task_id)
+    _task_store.mark_running(task_id)
+    _persist_task_snapshot(task_id)
+    proxy = normalize_proxy_url(req.proxy) if req.proxy else normalize_proxy_url(proxy_pool.get_next())
+    if proxy:
+        _log(task_id, f"使用代理: {_mask_proxy_url(proxy)}")
+    base_config = config_store.get_all() or {}
+
+    try:
+        with Session(engine) as session:
+            admin = session.get(AccountModel, req.admin_account_id)
+            if admin is None or admin.platform != "chatgpt":
+                raise RuntimeError("主 Team 账号不存在")
+            members: list[AccountModel] = []
+            for account_id in dict.fromkeys(req.account_ids):
+                account = session.get(AccountModel, account_id)
+                if account is not None and account.platform == "chatgpt":
+                    members.append(account)
+            external_emails = list(dict.fromkeys(req.emails))
+            if not members and not external_emails:
+                raise RuntimeError("没有可邀请的账号或邮箱")
+
+            _log(
+                task_id,
+                (
+                    f"开始接受 Team 邀请：主账号 {admin.email}，成员 {len(members)} 个"
+                    if req.accept_only
+                    else (
+                        f"开始 Team 邀请：主账号 {admin.email}，"
+                        f"池内账号 {len(members)} 个，外部邮箱 {len(external_emails)} 个"
+                    )
+                ),
+            )
+
+            def ensure_login(
+                account: AccountModel,
+                label: str,
+                *,
+                force: bool = False,
+            ) -> tuple[bool, str]:
+                sources = team_login_sources(account)
+                if sources and not force:
+                    return True, ""
+                if not req.login_missing_credentials and not force:
+                    return False, "没有已保存的登录凭证"
+                if not str(getattr(account, "password", "") or "").strip():
+                    if sources:
+                        return True, ""
+                    return False, "没有密码，无法先登录"
+
+                email = str(account.email or "").strip()
+                if force:
+                    _log(task_id, f"  {label} {email} 强制补登录，先用邮箱密码 + TOTP/邮箱验证码登录")
+                else:
+                    _log(task_id, f"  {label} {email} 缺少登录凭证，先用邮箱密码 + TOTP/邮箱验证码登录")
+                with get_account_lock(int(account.id)):
+                    login_result = login_account(
+                        email=email,
+                        password=account.password,
+                        extra=account.get_extra(),
+                        config=base_config,
+                        proxy=proxy,
+                        log_fn=lambda message: _log(task_id, f"    {message}"),
+                        task_control=control,
+                        attempt_id=task_id,
+                    )
+                    apply_login_result(
+                        account,
+                        login_result,
+                        session=session,
+                        commit=True,
+                    )
+                if not login_result.success:
+                    return False, login_result.summary()
+                if not team_login_sources(account):
+                    return False, "登录完成，但仍没有可用的 Team 凭证"
+                _log(task_id, f"  [OK] {label} {email} 登录完成，凭证已回填")
+                return True, ""
+
+            admin_ok, admin_error = ensure_login(admin, "主号")
+            if not admin_ok:
+                raise RuntimeError(f"Team 主号登录失败：{admin_error}")
+            resolved_workspace = resolve_team_workspace(
+                admin,
+                req.workspace_id,
+                proxy=proxy,
+            )
+
+            prepared_members: list[AccountModel] = []
+            login_failures: list[dict[str, Any]] = []
+            for member in members:
+                member_ok, member_error = ensure_login(
+                    member,
+                    "成员",
+                    force=req.force_login_members,
+                )
+                if member_ok:
+                    prepared_members.append(member)
+                    continue
+                email = str(member.email or "").strip()
+                login_failures.append(
+                    {
+                        "email": email,
+                        "ok": False,
+                        "error": f"登录失败：{member_error}",
+                    }
+                )
+                _log(task_id, f"  [FAIL] 成员 {email} {member_error}")
+
+            member_results: list[dict[str, Any]] = list(login_failures)
+            if prepared_members:
+                invite_result = invite_team_members(
+                    admin,
+                    prepared_members,
+                    workspace=resolved_workspace,
+                    proxy=proxy,
+                    role=req.role,
+                    seat_type=req.seat_type,
+                    resend_emails=req.resend_emails,
+                    accept_attempts=req.accept_attempts,
+                    accept_delay_seconds=req.accept_delay_seconds,
+                    accept_only=req.accept_only,
+                    log_fn=lambda message: _log(task_id, f"  {message}"),
+                )
+                member_results.extend(invite_result.get("members") or [])
+            if external_emails:
+                external_result = invite_external_team_members(
+                    admin,
+                    external_emails,
+                    workspace=resolved_workspace,
+                    proxy=proxy,
+                    role=req.role,
+                    seat_type=req.seat_type,
+                    resend_emails=req.resend_emails,
+                    log_fn=lambda message: _log(task_id, f"  {message}"),
+                )
+                member_results.extend(external_result.get("members") or [])
+
+            success_preview = sum(
+                1 for item in member_results if bool(item.get("ok"))
+            )
+            result = {
+                "ok": not login_failures
+                and success_preview == len(member_results),
+                "success": success_preview,
+                "members": member_results,
+                "workspace": resolved_workspace,
+            }
+
+            session.commit()
+            try:
+                refreshed = refresh_team_workspace_snapshot(
+                    admin,
+                    workspace=(
+                        resolved_workspace
+                    ),
+                    proxy=proxy,
+                    session=session,
+                    commit=True,
+                )
+                _log(
+                    task_id,
+                    f"已刷新远端成员快照，共 {len(refreshed['members'])} 人",
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log(task_id, f"[WARN] 远端成员快照刷新失败：{exc}")
+    except Exception as exc:
+        _log(task_id, f"[FAIL] Team 自动入组异常: {exc}")
+        if proxy:
+            proxy_pool.report_fail(proxy)
+        _task_store.finish(
+            task_id,
+            status="failed",
+            success=0,
+            registered=0,
+            skipped=0,
+            errors=[str(exc)],
+            error=str(exc),
+        )
+        _persist_task_snapshot(task_id)
+        _task_store.cleanup()
+        return
+
+    member_results = result.get("members") if isinstance(result.get("members"), list) else []
+    errors: list[str] = []
+    for item in member_results:
+        email = str(item.get("email") or "")
+        if item.get("ok"):
+            if item.get("pending"):
+                _log(task_id, f"[OK] {email} 邀请已发送，等待对方接受")
+                _save_task_log(
+                    "chatgpt",
+                    email,
+                    "success",
+                    detail={"action": "team_invite_external"},
+                )
+            else:
+                suffix = "（已在 Team 中）" if item.get("already_member") else ""
+                _log(task_id, f"[OK] {email} Team membership confirmed{suffix}")
+                _save_task_log(
+                    "chatgpt",
+                    email,
+                    "success",
+                    detail={"action": "team_invite"},
+                )
+        else:
+            reason = str(item.get("error") or "Team membership was not confirmed")
+            errors.append(f"{email}: {reason}")
+            _log(task_id, f"[FAIL] {email} {reason}")
+            _save_task_log(
+                "chatgpt",
+                email,
+                "failed",
+                error=reason,
+                detail={"action": "team_invite"},
+            )
+
+    total = len(member_results)
+    joined = sum(
+        1
+        for item in member_results
+        if bool(item.get("ok")) and not bool(item.get("pending"))
+    )
+    pending = sum(
+        1
+        for item in member_results
+        if bool(item.get("ok")) and bool(item.get("pending"))
+    )
+    failed = total - joined - pending
+    success = joined + pending
+    _task_store.update_counters(task_id, success=success, registered=total)
+    final_status = "stopped" if control.is_stop_requested() else "done"
+    _log(
+        task_id,
+        f"Team 邀请{'已停止' if final_status == 'stopped' else '完成'}："
+        f"已入组 {joined} 个，待接受 {pending} 个，失败 {failed} 个",
+    )
+    if proxy:
+        if result.get("ok"):
+            proxy_pool.report_success(proxy)
+        else:
+            proxy_pool.report_fail(proxy)
+    _task_store.finish(
+        task_id,
+        status=final_status,
+        success=success,
+        registered=total,
+        skipped=0,
+        errors=errors,
+    )
+    _persist_task_snapshot(task_id)
+    _task_store.cleanup()
 
 
 @router.post("/backfill-rt")
@@ -1349,6 +1949,9 @@ def _create_backfill_rt_task(req: BackfillRtTaskRequest, background_tasks: Backg
                 status=req.status,
                 plus_status=req.plus_status,
                 sms_verified=req.sms_verified,
+                two_factor_status=req.two_factor_status,
+                quality_status=req.quality_status,
+                cleanup_status=req.cleanup_status,
                 only_missing_rt=req.only_missing_rt,
             )
         except ValueError as exc:
@@ -1387,6 +1990,64 @@ def _create_backfill_rt_task(req: BackfillRtTaskRequest, background_tasks: Backg
     return {"task_id": task_id, "total": len(account_ids), "missing_ids": missing_ids}
 
 
+@router.post("/ccfp-check")
+def create_ccfp_check_task(req: CcfpCheckTaskRequest, background_tasks: BackgroundTasks):
+    level = str(req.level or "").strip().lower()
+    if level not in {"quick", "standard", "full"}:
+        raise HTTPException(400, "level 只能是 quick / standard / full")
+    model = str(req.model or "").strip()
+    if not model:
+        raise HTTPException(400, "请填写要检测的 Codex 模型名")
+
+    from services.chatgpt_account_selection import select_chatgpt_accounts
+
+    with chatgpt_enqueue_lock:
+        ensure_no_sms_stock_task()
+        ensure_task_capacity()
+        with Session(engine) as s:
+            try:
+                accounts, missing_ids = select_chatgpt_accounts(
+                    s,
+                    account_ids=req.account_ids,
+                    all_filtered=req.all_filtered,
+                    email=req.email,
+                    status=req.status,
+                    plus_status=req.plus_status,
+                    sms_verified=req.sms_verified,
+                    two_factor_status=req.two_factor_status,
+                    quality_status=req.quality_status,
+                    cleanup_status=req.cleanup_status,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            account_ids = [int(row.id) for row in accounts if row.id]
+
+        if not account_ids:
+            raise HTTPException(400, "没有匹配的账号")
+
+        task_id = f"ccfp_check_{int(time.time() * 1000)}"
+        _task_store.create(
+            task_id,
+            platform="chatgpt",
+            total=len(account_ids),
+            source="ccfp_check",
+            meta={
+                "kind": "ccfp_check",
+                "model": model,
+                "level": level,
+                "concurrency": req.concurrency,
+                "auto_mark_questionable": req.auto_mark_questionable,
+                "missing_ids": missing_ids,
+            },
+        )
+        _persist_task_snapshot(task_id)
+        _log(task_id, f"待检测账号 {len(account_ids)} 个")
+        if missing_ids:
+            _log(task_id, f"忽略不存在的账号: {missing_ids}")
+        background_tasks.add_task(_run_ccfp_check, task_id, account_ids, req)
+        return {"task_id": task_id, "total": len(account_ids), "missing_ids": missing_ids}
+
+
 @router.post("/bind-2fa")
 def create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundTasks):
     with chatgpt_enqueue_lock:
@@ -1399,6 +2060,22 @@ def _create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundT
     """给库里已有的 ChatGPT 账号补绑 TOTP 2FA。"""
     from services.chatgpt_two_factor import select_two_factor_targets
 
+    if req.replace_existing:
+        if not req.account_ids:
+            raise HTTPException(400, "换绑 2FA 必须显式选择已有旧 TOTP 的账号")
+        if req.all_filtered or any(
+            (
+                req.email,
+                req.status,
+                req.plus_status,
+                req.sms_verified,
+                req.two_factor_status,
+                req.quality_status,
+                req.cleanup_status,
+            )
+        ):
+            raise HTTPException(400, "换绑 2FA 只接受明确的账号 ID，不能混用列表筛选")
+
     with Session(engine) as s:
         try:
             accounts, missing_ids = select_two_factor_targets(
@@ -1409,7 +2086,11 @@ def _create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundT
                 status=req.status,
                 plus_status=req.plus_status,
                 sms_verified=req.sms_verified,
+                two_factor_status=req.two_factor_status,
+                quality_status=req.quality_status,
+                cleanup_status=req.cleanup_status,
                 only_missing_2fa=req.only_missing_2fa,
+                replace_existing=req.replace_existing,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -1418,21 +2099,25 @@ def _create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundT
     if not account_ids:
         if missing_ids:
             detail = "所选账号不存在"
+        elif req.replace_existing:
+            detail = "所选账号都没有可换绑的旧 TOTP 密钥"
         elif req.only_missing_2fa:
             detail = "所选账号都已经有 2FA 密钥了"
         else:
             detail = "没有匹配的账号"
         raise HTTPException(400, detail)
 
-    task_id = f"bind_2fa_{int(time.time() * 1000)}"
+    task_prefix = "rotate_2fa" if req.replace_existing else "bind_2fa"
+    task_id = f"{task_prefix}_{int(time.time() * 1000)}"
     _task_store.create(
         task_id,
         platform="chatgpt",
         total=len(account_ids),
         source="bind_2fa",
         meta={
-            "kind": "bind_2fa",
+            "kind": task_prefix,
             "only_missing_2fa": req.only_missing_2fa,
+            "replace_existing": req.replace_existing,
             "allow_login": req.allow_login,
             "concurrency": req.concurrency,
             "delay_seconds": req.delay_seconds,
@@ -1440,11 +2125,204 @@ def _create_bind_2fa_task(req: Bind2faTaskRequest, background_tasks: BackgroundT
         },
     )
     _persist_task_snapshot(task_id)
-    _log(task_id, f"待绑 2FA 账号 {len(account_ids)} 个")
+    _log(
+        task_id,
+        f"待{'换绑' if req.replace_existing else '绑'} 2FA 账号 {len(account_ids)} 个",
+    )
     if missing_ids:
         _log(task_id, f"忽略不存在的账号: {missing_ids}")
     background_tasks.add_task(_run_bind_2fa, task_id, account_ids, req)
     return {"task_id": task_id, "total": len(account_ids), "missing_ids": missing_ids}
+
+
+@router.post("/chatgpt-login")
+def create_chatgpt_login_task(
+    req: ChatGPTLoginTaskRequest, background_tasks: BackgroundTasks
+):
+    with chatgpt_enqueue_lock:
+        ensure_no_sms_stock_task()
+        ensure_task_capacity()
+        return _create_chatgpt_login_task(req, background_tasks)
+
+
+def _create_chatgpt_login_task(
+    req: ChatGPTLoginTaskRequest, background_tasks: BackgroundTasks
+):
+    """给库里已有的 ChatGPT 账号跑登录，补齐 Web 凭证。"""
+    from services.chatgpt_account_selection import select_chatgpt_accounts
+    from services.chatgpt_login import account_has_login_session
+
+    with Session(engine) as s:
+        try:
+            accounts, missing_ids = select_chatgpt_accounts(
+                s,
+                account_ids=req.account_ids,
+                all_filtered=req.all_filtered,
+                email=req.email,
+                status=req.status,
+                plus_status=req.plus_status,
+                sms_verified=req.sms_verified,
+                two_factor_status=req.two_factor_status,
+                quality_status=req.quality_status,
+                cleanup_status=req.cleanup_status,
+                keep=(lambda row: not account_has_login_session(row))
+                if req.only_missing_login
+                else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        account_ids = [int(row.id) for row in accounts if row.id]
+
+    if not account_ids:
+        if missing_ids:
+            detail = "所选账号不存在"
+        elif req.only_missing_login:
+            detail = "所选账号都已经有登录凭证了"
+        else:
+            detail = "没有匹配的账号"
+        raise HTTPException(400, detail)
+
+    task_id = f"chatgpt_login_{int(time.time() * 1000)}"
+    _task_store.create(
+        task_id,
+        platform="chatgpt",
+        total=len(account_ids),
+        source="chatgpt_login",
+        meta={
+            "kind": "chatgpt_login",
+            "only_missing_login": req.only_missing_login,
+            "concurrency": req.concurrency,
+            "delay_seconds": req.delay_seconds,
+            "missing_ids": missing_ids,
+        },
+    )
+    _persist_task_snapshot(task_id)
+    _log(task_id, f"待登录账号 {len(account_ids)} 个")
+    if missing_ids:
+        _log(task_id, f"忽略不存在的账号: {missing_ids}")
+    background_tasks.add_task(_run_chatgpt_login, task_id, account_ids, req)
+    return {"task_id": task_id, "total": len(account_ids), "missing_ids": missing_ids}
+
+
+@router.post("/team-invite")
+def create_team_invite_task(
+    req: TeamInviteTaskRequest,
+    background_tasks: BackgroundTasks,
+):
+    from core.db import AccountModel
+    from services.chatgpt_account_selection import select_chatgpt_accounts
+    from services.chatgpt_account_state import account_sms_verified
+
+    if req.role != "standard-user":
+        raise HTTPException(400, "当前只支持 standard-user 邀请角色")
+    if req.seat_type not in {"default", "usage_based"}:
+        raise HTTPException(400, "未知 Team 席位类型")
+    member_ids = list(dict.fromkeys(int(value) for value in req.account_ids))
+    external_emails: list[str] = []
+    seen_external_emails: set[str] = set()
+    for raw_email in req.emails:
+        email = str(raw_email or "").strip()
+        if not re.fullmatch(r"[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+", email):
+            raise HTTPException(400, f"邮箱格式不正确：{email or '(空)'}")
+        email_key = email.casefold()
+        if email_key in seen_external_emails:
+            raise HTTPException(400, f"外部邀请邮箱重复：{email}")
+        seen_external_emails.add(email_key)
+        external_emails.append(email)
+    if not member_ids and not external_emails:
+        raise HTTPException(400, "请选择池内账号或输入外部邮箱")
+    if req.accept_only and external_emails:
+        raise HTTPException(400, "外部邮箱邀请不能使用“接受邀请”操作")
+    if req.admin_account_id in member_ids:
+        raise HTTPException(400, "主 Team 账号不能同时出现在邀请成员中")
+
+    with Session(engine) as session:
+        admin = session.get(AccountModel, req.admin_account_id)
+        if admin is None or admin.platform != "chatgpt":
+            raise HTTPException(404, "主 Team 账号不存在")
+        admin_extra = admin.get_extra()
+        admin_email = str(admin_extra.get("bound_email") or admin.email or "").strip()
+        if admin_email.casefold() in seen_external_emails:
+            raise HTTPException(400, "不能邀请 Team 主号自己的邮箱")
+        if external_emails:
+            pool_accounts = session.exec(
+                select(AccountModel).where(AccountModel.platform == "chatgpt")
+            ).all()
+            for account in pool_accounts:
+                if account.id == admin.id:
+                    continue
+                extra = account.get_extra()
+                email = str(extra.get("bound_email") or account.email or "").strip()
+                if email.casefold() in seen_external_emails:
+                    raise HTTPException(
+                        400,
+                        f"外部邮箱已在账号池中，请改用账号选择：{email}",
+                    )
+        if member_ids:
+            members, missing_ids = select_chatgpt_accounts(
+                session,
+                account_ids=member_ids,
+            )
+        else:
+            members, missing_ids = [], []
+        if missing_ids:
+            raise HTTPException(400, f"以下账号不存在或不属于 ChatGPT: {missing_ids}")
+
+        seen_emails = set(seen_external_emails)
+        for account in members:
+            if not req.accept_only and not account_sms_verified(account):
+                raise HTTPException(400, f"账号 #{account.id} 没有已接码记录")
+            extra = account.get_extra()
+            email = str(extra.get("bound_email") or account.email or "").strip()
+            email_key = email.casefold()
+            if email_key in seen_emails:
+                raise HTTPException(400, f"账号 #{account.id} 使用了重复的邀请邮箱")
+            seen_emails.add(email_key)
+        if admin_email.casefold() in seen_emails:
+            raise HTTPException(400, "不能邀请 Team 主号自己的邮箱")
+
+    req.account_ids = member_ids
+    req.emails = external_emails
+
+    with chatgpt_enqueue_lock:
+        ensure_no_sms_stock_task()
+        ensure_task_capacity()
+        task_id = f"team_invite_{int(time.time() * 1000)}"
+        _task_store.create(
+            task_id,
+            platform="chatgpt",
+            total=len(members) + len(external_emails),
+            source="team_invite",
+            meta={
+                "kind": "team_invite",
+                "admin_account_id": req.admin_account_id,
+                "workspace_id": req.workspace_id,
+                "seat_type": req.seat_type,
+                "role": req.role,
+                "login_missing_credentials": req.login_missing_credentials,
+                "force_login_members": req.force_login_members,
+                "accept_only": req.accept_only,
+                "external_email_count": len(external_emails),
+            },
+        )
+        _persist_task_snapshot(task_id)
+        _log(
+            task_id,
+            (
+                f"待接受 Team 邀请的账号 {len(members)} 个"
+                if req.accept_only
+                else (
+                    f"待邀请 Team 目标 {len(members) + len(external_emails)} 个"
+                    f"（外部邮箱 {len(external_emails)} 个）"
+                )
+            ),
+        )
+        background_tasks.add_task(_run_team_invite, task_id, req)
+    return {
+        "task_id": task_id,
+        "total": len(members) + len(external_emails),
+        "missing_ids": missing_ids,
+    }
 
 
 @router.post("/register")

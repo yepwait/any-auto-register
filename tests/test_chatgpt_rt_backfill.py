@@ -88,9 +88,21 @@ def _backfiller(flows, **overrides):
 
 
 class RefreshTokenBackfillerTests(unittest.TestCase):
+    def test_login_strategy_allows_email_otp_but_forbids_signup(self):
+        from platforms.chatgpt.rt_backfill import _LOGIN_OVERRIDES
+
+        overrides = _backfiller([])._env_overrides(_LOGIN_OVERRIDES)
+
+        self.assertEqual(
+            overrides["PROTOCOL_LOGIN_ALLOW_EMAIL_OTP_FALLBACK"],
+            "1",
+        )
+        self.assertEqual(overrides["PROTOCOL_LOGIN_NO_SIGNUP"], "1")
+
     def test_session_strategy_wins_without_touching_login(self):
         flow = _FakeFlow(session_result={"refresh_token": "rt-new", "access_token": "at-new"})
-        result = _backfiller([flow]).run()
+        mail_provider = mock.Mock()
+        result = _backfiller([flow], mail_provider=mail_provider).run()
 
         self.assertTrue(result.success)
         self.assertEqual(result.strategy, STRATEGY_SESSION)
@@ -98,6 +110,43 @@ class RefreshTokenBackfillerTests(unittest.TestCase):
         self.assertEqual(result.access_token, "at-new")
         self.assertEqual(flow.codex_calls, 1)
         self.assertEqual(flow.login_calls, [])
+        mail_provider.prime.assert_not_called()
+        mail_provider.wait_for_otp.assert_not_called()
+
+    def test_session_account_deleted_short_circuits_protocol_login(self):
+        session_flow = _FakeFlow(
+            session_error=RuntimeError(
+                "403 - You do not have an account because it has been deleted or deactivated."
+            )
+        )
+        login_flow = _FakeFlow(login_result={"refresh_token": "rt-login"})
+
+        result = _backfiller([session_flow, login_flow]).run()
+
+        self.assertFalse(result.success)
+        self.assertTrue(result.account_deleted)
+        self.assertEqual(login_flow.login_calls, [])
+        self.assertEqual(len(result.attempts), 1)
+        self.assertIn("deleted or deactivated", result.error_message)
+
+    def test_session_non_deleted_errors_still_fall_back_to_login(self):
+        for message in (
+            "密码错误",
+            "403 - deactivated_workspace",
+            "403 Forbidden",
+            "会话失效",
+        ):
+            with self.subTest(message=message):
+                session_flow = _FakeFlow(session_error=RuntimeError(message))
+                login_flow = _FakeFlow(
+                    login_result={"refresh_token": "rt-login"}
+                )
+
+                result = _backfiller([session_flow, login_flow]).run()
+
+                self.assertTrue(result.success)
+                self.assertFalse(result.account_deleted)
+                self.assertEqual(len(login_flow.login_calls), 1)
 
     def test_looks_deleted_only_matches_openai_wording(self):
         """只有明确读到"已删除或停用"才算 deleted，其余失败原因一律不算。"""
@@ -331,6 +380,26 @@ class ProtocolOverridesTests(unittest.TestCase):
 
 
 class BackfillPersistenceTests(unittest.TestCase):
+    def test_only_success_clears_local_cache_in_both_paths(self):
+        from api.actions import _apply_action_result
+
+        original = {"chatgpt_local": {"auth": {"state": "unauthorized"}},
+                    "chatgpt_team": {"workspace_id": "one"}, "plus_check": {"status": "team_active"}}
+        for success in (True, False):
+            for via_action in (True, False):
+                model = AccountModel(platform="chatgpt", email="test@example.com", status="registered")
+                model.set_extra(original)
+                result = self._result(success=success, refresh_token="new" if success else "", access_token="")
+                if via_action:
+                    action = {"ok": success, "account_extra_patch": build_extra_patch(result)}
+                    _apply_action_result("chatgpt", "backfill_refresh_token", model, action, mock.Mock())
+                else:
+                    apply_backfill_result(model, result)
+                extra = model.get_extra()
+                self.assertEqual(extra.get("chatgpt_local"), None if success else original["chatgpt_local"])
+                for key in ("chatgpt_team", "plus_check"):
+                    self.assertEqual(extra[key], original[key])
+
     def _result(self, **overrides):
         from platforms.chatgpt.rt_backfill import BackfillAttempt, BackfillResult
 
@@ -445,7 +514,9 @@ class BackfillAccountDataTests(unittest.TestCase):
         with mock.patch(
             "services.chatgpt_otp_mailbox.resolve_otp_mail_provider",
             return_value=(sentinel, ""),
-        ), mock.patch.object(chatgpt_rt_backfill, "RefreshTokenBackfiller") as backfiller_cls:
+        ) as resolve_mail, mock.patch.object(
+            chatgpt_rt_backfill, "RefreshTokenBackfiller"
+        ) as backfiller_cls:
             backfiller_cls.return_value.run.return_value = "result-sentinel"
             outcome = chatgpt_rt_backfill.backfill_account_data(
                 email="demo@example.com",
@@ -459,6 +530,7 @@ class BackfillAccountDataTests(unittest.TestCase):
         self.assertIs(kwargs["mail_provider"], sentinel)
         self.assertEqual(kwargs["session_token"], "st")
         self.assertEqual(kwargs["access_token"], "at")
+        self.assertFalse(resolve_mail.call_args.kwargs["prime"])
 
     def test_unreachable_mailbox_reason_reaches_engine(self):
         from services import chatgpt_rt_backfill

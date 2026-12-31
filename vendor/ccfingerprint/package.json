@@ -1,0 +1,64 @@
+{
+  "name": "ccfingerprint",
+  "version": "2.7.0",
+  "description": "AI Model Identity Fingerprinting Tool - Detect model downgrades and substitution behind API relays via capability probes, API signals and deterministic local scoring / AI 模型身份指纹识别工具 - 用能力探针、接口信号与本地确定性评分检测中转站降智与换模型",
+  "main": "src/init.js",
+  "bin": {
+    "ccfp": "bin/ccfp.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "ai",
+    "llm",
+    "fingerprint",
+    "model-identification",
+    "claude",
+    "cursor",
+    "copilot",
+    "windsurf",
+    "kiro",
+    "chatgpt",
+    "gpt",
+    "anthropic",
+    "openai",
+    "augment",
+    "cline",
+    "trae",
+    "identity",
+    "verification",
+    "codex",
+    "gemini",
+    "opencode",
+    "qwen",
+    "antigravity",
+    "agent-skills",
+    "api-relay",
+    "model-substitution"
+  ],
+  "author": "honeymeta <dev@honeymeta.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HoneyMeta/ccfingerprint.git"
+  },
+  "homepage": "https://github.com/HoneyMeta/ccfingerprint",
+  "bugs": {
+    "url": "https://github.com/HoneyMeta/ccfingerprint/issues"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "README_EN.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "commander": "^14.0.0"
+  },
+  "type": "module"
+}

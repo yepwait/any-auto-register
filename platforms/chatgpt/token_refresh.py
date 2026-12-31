@@ -6,6 +6,7 @@ Token 刷新模块
 from __future__ import annotations
 
 import logging
+import re
 import json
 import time
 from typing import Optional, Dict, Any, Tuple
@@ -13,8 +14,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from curl_cffi import requests as cffi_requests
-
-from platforms.chatgpt.protocol.response_summary import describe_error
 
 # from ..config.settings import get_settings  # removed: external dep
 # from ..database.session import get_db  # removed: external dep
@@ -32,6 +31,29 @@ class TokenRefreshResult:
     refresh_token: str = ""
     expires_at: Optional[datetime] = None
     error_message: str = ""
+    http_status: int = 0
+    error_code: str = ""
+
+
+def safe_refresh_error_code(value: Any) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value):
+        return value
+    return ""
+
+
+def _refresh_payload(response: Any, result: TokenRefreshResult) -> dict:
+    result.http_status = response.status_code
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if result.http_status != 200:
+        error = payload.get("error")
+        nested = error.get("code") if isinstance(error, dict) else error
+        result.error_code = safe_refresh_error_code(payload.get("code")) or safe_refresh_error_code(nested)
+    return payload
 
 
 class TokenRefreshManager:
@@ -96,16 +118,16 @@ class TokenRefreshManager:
                 timeout=30
             )
 
+            data = _refresh_payload(response, result)
             if response.status_code != 200:
                 result.error_message = f"Session token 刷新失败: HTTP {response.status_code}"
                 logger.warning(result.error_message)
                 return result
 
-            data = response.json()
-
             # 提取 access_token
             access_token = data.get("accessToken")
             if not access_token:
+                result.error_code = "missing_access_token"
                 result.error_message = "Session token 刷新失败: 未找到 accessToken"
                 logger.warning(result.error_message)
                 return result
@@ -126,8 +148,8 @@ class TokenRefreshManager:
             logger.info(f"Session token 刷新成功，过期时间: {expires_at}")
             return result
 
-        except Exception as e:
-            result.error_message = f"Session token 刷新异常: {str(e)}"
+        except Exception:
+            result.error_message = "Session token 刷新异常"
             logger.error(result.error_message)
             return result
 
@@ -172,12 +194,11 @@ class TokenRefreshManager:
                 timeout=30
             )
 
+            data = _refresh_payload(response, result)
             if response.status_code != 200:
                 result.error_message = f"OAuth token 刷新失败: HTTP {response.status_code}"
-                logger.warning(f"{result.error_message}, 服务端说: {describe_error(response.text)}")
+                logger.warning(result.error_message)
                 return result
-
-            data = response.json()
 
             # 提取令牌
             access_token = data.get("access_token")
@@ -185,6 +206,7 @@ class TokenRefreshManager:
             expires_in = data.get("expires_in", 3600)
 
             if not access_token:
+                result.error_code = "missing_access_token"
                 result.error_message = "OAuth token 刷新失败: 未找到 access_token"
                 logger.warning(result.error_message)
                 return result
@@ -200,8 +222,8 @@ class TokenRefreshManager:
             logger.info(f"OAuth token 刷新成功，过期时间: {expires_at}")
             return result
 
-        except Exception as e:
-            result.error_message = f"OAuth token 刷新异常: {str(e)}"
+        except Exception:
+            result.error_message = "OAuth token 刷新异常"
             logger.error(result.error_message)
             return result
 

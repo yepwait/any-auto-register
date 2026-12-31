@@ -146,6 +146,30 @@ def test_unknown_quota_prevents_registration_even_all_limits_zero(monkeypatch):
     register.assert_not_called();assert pool.daily_used()==0
 
 
+def test_known_quota_floor_reaches_target_despite_unknown_accounts(monkeypatch):
+    unknown={**snapshot(0),'remaining_quota':None,'known_remaining_quota':120,
+             'quota_known':False,'unknown_quota_accounts':2,'available_accounts':3}
+    monkeypatch.setattr(pool.WebPoolClient,'snapshot',Mock(return_value=unknown))
+    register=Mock()
+    result=run(settings(target_value=100),register=register)
+    assert result.attempts==result.registrations==0
+    assert not result.refill_started
+    assert result.snapshot['known_remaining_quota']==120
+    register.assert_not_called();assert pool.daily_used()==0
+
+
+def test_known_quota_floor_only_short_circuits_thresholds_it_confirms():
+    unknown={**snapshot(0),'remaining_quota':None,'known_remaining_quota':80,
+             'quota_known':False,'unknown_quota_accounts':1}
+    config=settings(target_mode='quota',target_value=100,refill_below=80)
+    assert not pool.should_start_refill(config,unknown)
+    with pytest.raises(pool.QuotaUnavailable):
+        pool.target_reached(config,unknown)
+    with pytest.raises(pool.QuotaUnavailable):
+        pool.should_start_refill(config,{**unknown,'known_remaining_quota':79})
+    assert pool.target_reached(config,{**unknown,'known_remaining_quota':100})
+
+
 def test_remote_error_breaks_instead_of_becoming_infinite_retry(monkeypatch):
     monkeypatch.setattr(pool.WebPoolClient,'snapshot',Mock(side_effect=pool.PoolError('HTTP 503')))
     register=Mock()

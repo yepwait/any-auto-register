@@ -21,7 +21,15 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional, Any
-from urllib.parse import urlparse, parse_qs, parse_qsl, urljoin, urlencode, urlunparse
+from urllib.parse import (
+    parse_qs,
+    parse_qsl,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlsplit,
+    urlunparse,
+)
 
 from platforms.chatgpt.protocol.config import Config
 from platforms.chatgpt.protocol.fingerprint import (
@@ -33,7 +41,11 @@ from platforms.chatgpt.protocol.fingerprint import (
 )
 from platforms.chatgpt.protocol.mail_provider import MailProvider
 from platforms.chatgpt.protocol.http_client import create_http_session, USER_AGENT
-from platforms.chatgpt.protocol.phone_flow import PhoneRegisterMixin
+from platforms.chatgpt.protocol.phone_flow import (
+    PhoneRegisterMixin,
+    is_flow_state_error,
+    is_phone_rejected_error,
+)
 from platforms.chatgpt.protocol.response_summary import describe_error
 from platforms.chatgpt.protocol.totp import totp_now as _totp_now
 
@@ -45,6 +57,14 @@ class PhoneVerificationRequiredError(RuntimeError):
 
     def __init__(self):
         super().__init__("Web-only 注册遇到 phone challenge：服务端要求手机验证，本次失败（不接码、不绕过）")
+
+
+class LoginStateInvalidError(RuntimeError):
+    pass
+
+
+class AccountDeactivatedError(RuntimeError):
+    pass
 
 
 class AuthResult:
@@ -800,6 +820,12 @@ class AuthFlow(PhoneRegisterMixin):
         )
         return True
 
+    @staticmethod
+    def _prime_otp_mail_provider(mail_provider: Optional[MailProvider]) -> None:
+        prime = getattr(mail_provider, "prime", None)
+        if callable(prime):
+            prime()
+
     def _codex_drive_login_from_log_in(self, mail_provider: Optional[MailProvider] = None) -> str:
         """
         当 Codex 授权回落到 /log-in 时，补走一次纯协议登录推进状态机。
@@ -873,6 +899,7 @@ class AuthFlow(PhoneRegisterMixin):
                 otp_timeout = max(10, int(self._get_env("OTP_TIMEOUT", "60")))
             except Exception:
                 otp_timeout = 180
+            self._prime_otp_mail_provider(mail_provider)
             otp_sent_at = time.time()
             if not self.kickoff_otp_delivery("codex_login_need_otp"):
                 self.send_otp()
@@ -935,6 +962,154 @@ class AuthFlow(PhoneRegisterMixin):
         pt = (page_type or "").strip().lower()
         cu = (continue_url or "").strip().lower()
         return (pt == "mfa_challenge") or ("/mfa-challenge/" in cu)
+
+    @staticmethod
+    def _extract_mfa_challenge_id(step: dict | None, continue_url: str = "") -> str:
+        """从继续地址或 mfa_challenge payload 中提取 challenge ID。"""
+        match = re.search(r"/mfa-challenge/([^/?#]+)", continue_url or "")
+        if match:
+            return match.group(1).strip()
+
+        page = step.get("page", {}) if isinstance(step, dict) else {}
+        payload = page.get("payload", {}) if isinstance(page, dict) else {}
+        if not isinstance(payload, dict):
+            return ""
+
+        containers = [payload]
+        for key in ("mfa_challenge", "challenge"):
+            nested = payload.get(key)
+            if isinstance(nested, dict):
+                containers.append(nested)
+
+        for container in containers:
+            for key in ("challenge_id", "mfa_challenge_id", "id"):
+                value = str(container.get(key) or "").strip()
+                if value:
+                    return value
+        return ""
+
+    def _complete_mfa_challenge(self, step: dict, email: str) -> dict:
+        """提交 TOTP；缺少密钥或 challenge ID 时明确失败，不回落邮箱验证码。"""
+        continue_url = self._extract_continue_url_from_step(step)
+        challenge_id = self._extract_mfa_challenge_id(step, continue_url)
+        totp_secret = str(self.result.totp_secret or "").strip()
+        if not totp_secret and self._account_callback:
+            try:
+                credentials = self._account_callback(email) or {}
+                totp_secret = str(credentials.get("totp_secret") or "").strip()
+                if totp_secret:
+                    self.result.totp_secret = totp_secret
+            except Exception as exc:
+                logger.warning("读取账号 TOTP 密钥失败: %s", exc)
+
+        if not totp_secret:
+            raise RuntimeError("账号要求 TOTP 2FA，但数据库里没有可用密钥")
+        if not challenge_id:
+            raise RuntimeError("账号要求 TOTP 2FA，但服务端响应里没有 challenge ID")
+
+        logger.info("提交 TOTP 码进行 2FA 验证（challenge_id=%s...）", challenge_id[:16])
+        return self.submit_mfa_totp(_totp_now(totp_secret), challenge_id)
+
+    def _try_direct_password_login(self, password: str, referer: str = "") -> dict | None:
+        """从同一 OAuth 会话直接打开密码页，绕过优先返回的邮箱 OTP 页面。"""
+        headers = self._navigation_headers()
+        headers["Referer"] = referer or "https://auth.openai.com/"
+        resp = self.session.get(
+            "https://auth.openai.com/log-in/password",
+            headers=headers,
+            timeout=30,
+            allow_redirects=True,
+        )
+        self._trace_http("direct_login_password_page", resp)
+        final_path = urlsplit(str(getattr(resp, "url", "") or "")).path.lower()
+        if resp.status_code != 200 or final_path != "/log-in/password":
+            logger.info(
+                "直接打开密码页未命中: status=%s path=%s",
+                resp.status_code,
+                final_path or "(empty)",
+            )
+            return None
+
+        device_id = (
+            (self.result.device_id or "").strip()
+            or self._get_cookie_value_by_name("oai-did")
+        )
+        self.get_sentinel_token(device_id, flow="password_verify")
+        return self.login_password_verify(password)
+
+    @staticmethod
+    def _extract_workspace_selection(step: dict | None) -> tuple[str, str]:
+        """从 workspace 响应中选组织工作区，其次才选个人工作区。"""
+        if not isinstance(step, dict):
+            return "", ""
+        auth_session = step.get("oai-client-auth-session") or {}
+        workspaces = (
+            auth_session.get("workspaces")
+            if isinstance(auth_session, dict)
+            else None
+        )
+        if not isinstance(workspaces, list):
+            return "", ""
+
+        candidates = [
+            item
+            for item in workspaces
+            if isinstance(item, dict) and str(item.get("id") or "").strip()
+        ]
+        organization = next(
+            (
+                item
+                for item in candidates
+                if str(item.get("kind") or "").strip().lower() == "organization"
+            ),
+            None,
+        )
+        selected = organization or (candidates[0] if candidates else None)
+        if selected is None:
+            return "", ""
+        return (
+            str(selected.get("id") or "").strip(),
+            str(selected.get("kind") or "").strip().lower(),
+        )
+
+    def _select_workspace_if_needed(self, step: dict) -> dict:
+        """MFA/密码完成后选择组织工作区，取得 callback，避免停在 /workspace。"""
+        continue_url = self._extract_continue_url_from_step(step)
+        page_type = self._extract_page_type(step).strip().lower()
+        path = urlsplit(continue_url or "").path.lower()
+        if page_type != "workspace" and path != "/workspace":
+            return step
+
+        workspace_id, workspace_kind = self._extract_workspace_selection(step)
+        if not workspace_id:
+            raise RuntimeError("登录已进入 workspace 页面，但响应里没有可选工作区")
+
+        logger.info(
+            "选择登录工作区: kind=%s",
+            workspace_kind or "unknown",
+        )
+        headers = self._common_headers(
+            continue_url or "https://auth.openai.com/workspace"
+        )
+        headers["Content-Type"] = "application/json"
+        resp = self.session.post(
+            "https://auth.openai.com/api/accounts/workspace/select",
+            headers=headers,
+            json={"workspace_id": workspace_id},
+            timeout=30,
+        )
+        self._trace_http("select_login_workspace", resp)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                "选择登录工作区失败: "
+                f"{resp.status_code} - {describe_error(resp.text)}"
+            )
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        self._guard_phone_step(data)
+        return data
 
     def _phone_headers(self, referer: str) -> dict:
         headers = self._common_headers(referer)
@@ -1097,32 +1272,7 @@ class AuthFlow(PhoneRegisterMixin):
             provider_key, per_phone_timeout, max_phone_attempts, max_code_retries_per_phone,
         )
 
-        # OpenAI "号已被使用 / 不允许" 类错误关键字
-        _PHONE_REJECTED_PATTERNS = (
-            "phone_number_already_in_use", "already_in_use", "already_taken",
-            "phone_already_verified", "already_verified",
-            "disallowed_phone", "invalid_phone_number", "phone_number_invalid",
-            "blocked_phone", "phone_number_blocked",
-            "suspicious behavior from phone",  # OpenAI 风控：号段可疑
-        )
-        def _is_phone_rejected(s: str) -> bool:
-            sl = (s or "").lower()
-            return any(p in sl for p in _PHONE_REJECTED_PATTERNS)
-
-        # OpenAI 侧流程状态已经不在 add-phone 上了（前一个号窗口耗尽、authorize 被
-        # 重置等）。这类错和号码无关：接着换号只会一秒一个地重复同样的报错，把钱
-        # 烧在租号上。交回上层重走 authorize 才有意义。
-        _FLOW_STATE_PATTERNS = (
-            "invalid authorization step",
-            "invalid_authorization_step",
-            "invalid state",
-            "invalid_state",
-        )
-
-        def _is_flow_state_error(s: str) -> bool:
-            sl = (s or "").lower()
-            return any(p in sl for p in _FLOW_STATE_PATTERNS)
-
+        # 错误分类统一走 phone_flow，避免两份关键字表漂移（曾漏掉 phone_number_in_use）。
         last_err: Optional[Exception] = None
         # 同一句未识别错误连着来，说明问题不在号上（OpenAI 侧状态、风控、参数都可能），
         # 再换号也只是按秒烧租号额度。连续 3 次就收手。
@@ -1167,13 +1317,14 @@ class AuthFlow(PhoneRegisterMixin):
                     ctrl.mark_send_failed(err_text)
                     last_err = e
                     break
-                if _is_phone_rejected(err_text):
+                if is_phone_rejected_error(err_text):
                     logger.warning("[sms] 号 %s 被 OpenAI 拒（已用过/不允许）: %s",
                                    phone, err_text[:200])
+                    ctrl.mark_country_rejected()
                     ctrl.mark_send_failed(err_text)
                     last_err = e
                     continue
-                if _is_flow_state_error(err_text):
+                if is_flow_state_error(err_text):
                     logger.warning(
                         "[sms] add-phone 步骤已失效（%s）：这不是号码问题，"
                         "继续换号只会一秒一个地重复同样的错，本轮到此为止，"
@@ -1394,7 +1545,13 @@ class AuthFlow(PhoneRegisterMixin):
                 continue_url = ""
                 try:
                     continue_url = self._codex_drive_login_from_log_in(mail_provider=mail_provider)
+                except AccountDeactivatedError:
+                    raise
                 except Exception as e:
+                    from services.chatgpt_account_state import is_account_deactivated_message
+
+                    if is_account_deactivated_message("", str(e)):
+                        raise AccountDeactivatedError(str(e)) from e
                     logger.warning(f"Codex 登录推进失败，改走 no-prompt 兜底: {e}")
                 if continue_url:
                     # 命中 add-phone 时，支持“刷新重试”策略（不立刻放弃）
@@ -1465,6 +1622,8 @@ class AuthFlow(PhoneRegisterMixin):
                 redirect_uri=redirect_uri,
                 client_id=client_id,
             )
+        except AccountDeactivatedError:
+            raise
         except Exception as e:
             logger.warning(f"Codex OAuth 交换异常: {e}")
             return False
@@ -1819,7 +1978,12 @@ class AuthFlow(PhoneRegisterMixin):
         headers = self._common_headers("https://chatgpt.com/auth/login")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         if not self.result.device_id:
-            self.result.device_id = str(uuid.uuid4())
+            # warmup already planted oai-did. Reusing it keeps ext-oai-did and
+            # the cookie on the same device, which authorize/continue requires.
+            self.result.device_id = (
+                self._get_cookie_value_by_name("oai-did")
+                or str(uuid.uuid4())
+            )
         query_params: dict[str, str] = {
             "prompt": "login",
             "screen_hint": "login_or_signup",
@@ -1944,13 +2108,17 @@ class AuthFlow(PhoneRegisterMixin):
             "timezone": fp.get("timezone", ""),  # IP 联动时区
         }
 
-    def get_sentinel_token(self, device_id: str) -> str:
-        logger.info("[4/10] 获取 Sentinel Token (PoW)...")
+    def get_sentinel_token(
+        self,
+        device_id: str,
+        flow: str = "authorize_continue",
+    ) -> str:
+        logger.info("[4/10] 获取 Sentinel Token (PoW, flow=%s)...", flow)
         from platforms.chatgpt.protocol.sentinel import get_sentinel_token
         result = get_sentinel_token(
             self.session,
             device_id=device_id,
-            flow="authorize_continue",
+            flow=flow,
             **self._sentinel_fp_kwargs(),
         )
         token, so_token = result
@@ -2002,10 +2170,19 @@ class AuthFlow(PhoneRegisterMixin):
                 "authorize/continue 非 200: status=%s screen_hint=%s req_id=%s content_type=%s %s",
                 resp.status_code, screen_hint, req_id, ct, reason,
             )
-            raise RuntimeError(
+            message = (
                 f"authorize/continue 失败(screen_hint={screen_hint}): "
                 f"HTTP {resp.status_code} req_id={req_id} {reason}"
             )
+            if screen_hint == "login" and resp.status_code == 409:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                error = data.get("error") if isinstance(data, dict) else None
+                if isinstance(error, dict) and error.get("code") == "invalid_state":
+                    raise LoginStateInvalidError(message)
+            raise RuntimeError(message)
         try:
             return resp.json() if resp is not None else {}
         except Exception:
@@ -2571,7 +2748,10 @@ class AuthFlow(PhoneRegisterMixin):
                     # 200 但没 continue_url：可能 set 了 cookie，直接让 caller 重 GET authorize
                     if status == 200:
                         logger.debug(f"choose-an-account POST {url} 200 OK 无 continue_url，假定 cookie 已 set")
-                        return current_url  # 让外层重 GET 一次，cookie 已被 server set
+                        # 选号成功后要重新从 authorize 起点走，而不是重 GET
+                        # /choose-an-account 本身；重 GET 选择页会停在 200 页面，
+                        # Codex OAuth 永远拿不到 callback。
+                        return str(getattr(self, "_oauth_auth_url", "") or "").strip() or current_url
             except Exception as e:
                 print(f"[choose-an-account] {method} {url} [{kind}] -> EXC {e}", flush=True)
                 continue
@@ -2631,6 +2811,14 @@ class AuthFlow(PhoneRegisterMixin):
         referer = "https://auth.openai.com/"
 
         for i in range(max_hops):
+            # callback 的授权码只能由调用方显式消费一次。若 start_url 本身
+            # 就是 callback（例如登录 MFA 完成后直接返回 callback），这里
+            # 不能先 GET，否则 NextAuth 的 code 已被用掉，调用方再消费就拿
+            # 不到 session-token。
+            if "/api/auth/callback/openai" in current_url:
+                callback_url = current_url
+                logger.info("捕获 callback URL（未消费）")
+                break
             self._guard_phone_verification(continue_url=current_url)
             # 逐跳整页导航，头必须像浏览器：同 auth_oauth_init，旧版只发
             # Accept/Referer/UA，缺 client hints 和 Sec-Fetch-*（实测那正是
@@ -2654,9 +2842,6 @@ class AuthFlow(PhoneRegisterMixin):
             self._guard_phone_verification(continue_url=str(getattr(resp, "url", "") or ""))
             self._guard_phone_verification(continue_url=resp.headers.get("Location", ""))
             referer = current_url
-
-            if "/api/auth/callback/openai" in current_url:
-                callback_url = current_url
 
             # workspace 页面常见为 200，需要主动调 workspace/select 获取下一跳
             if "/workspace" in current_url and resp.status_code == 200:
@@ -2763,34 +2948,56 @@ class AuthFlow(PhoneRegisterMixin):
 
     # ── Step 11: 获取 session ──
     def _extract_session_cookie(self) -> str:
-        """多路兜底提取 __Secure-next-auth.session-token cookie。
+        """多路兜底提取 NextAuth 会话 cookie。
 
         curl_cffi 在某些情况下按 domain 隔离 cookie，session.cookies.get(name) 拿不到，
         所以这里把所有 cookie 都遍历一遍，按名字精确匹配。
         """
-        target = "__Secure-next-auth.session-token"
-        # 路径1：直接 get
+        targets = (
+            "__Secure-next-auth.session-token",
+            "__Secure-authjs.session-token",
+            "next-auth.session-token",
+        )
+        jar_values: dict[str, str] = {}
         try:
-            v = self.session.cookies.get(target, "")
-            if v:
-                return v
+            for cookie in self.session.cookies:
+                name = getattr(cookie, "name", "") if hasattr(cookie, "name") else ""
+                value = getattr(cookie, "value", "") or ""
+                if name and value:
+                    jar_values[name] = value
         except Exception:
             pass
-        # 路径2：遍历 jar
-        try:
-            for c in self.session.cookies:
-                name = getattr(c, "name", "") if hasattr(c, "name") else str(c)
-                if name == target:
-                    val = getattr(c, "value", "") or ""
-                    if val:
-                        return val
-        except Exception:
-            pass
-        # 路径3：用 _get_cookie_value_by_name（不挑 domain）
-        try:
-            return self._get_cookie_value_by_name(target)
-        except Exception:
-            return ""
+
+        for target in targets:
+            try:
+                value = self.session.cookies.get(target, "")
+            except Exception:
+                value = ""
+            value = str(value or jar_values.get(target, "")).strip()
+            if value:
+                return value
+
+            chunks: list[tuple[int, str]] = []
+            prefix = f"{target}."
+            for name, chunk in jar_values.items():
+                if not name.startswith(prefix):
+                    continue
+                suffix = name[len(prefix):]
+                if suffix.isdigit():
+                    chunks.append((int(suffix), chunk))
+            if chunks:
+                chunks.sort(key=lambda item: item[0])
+                joined = "".join(chunk for _, chunk in chunks).strip()
+                if joined:
+                    return joined
+
+            try:
+                value = str(self._get_cookie_value_by_name(target) or "").strip()
+            except Exception:
+                value = ""
+            if value:
+                return value
+        return ""
 
     def get_auth_session(self) -> tuple[str, str]:
         """获取 session_token 和 access_token。
@@ -2842,20 +3049,28 @@ class AuthFlow(PhoneRegisterMixin):
         return session_token, access_token
 
     def _consume_callback_for_session(self, callback_url: str) -> bool:
-        """主动 GET callback URL 让 chatgpt.com NextAuth 设 session cookie。
-
-        协议层 follow_redirect_chain 故意不消费 callback（为后续 OAuth token exchange 留 code），
-        但这导致 NextAuth 永远不会写 __Secure-next-auth.session-token cookie。
-        在拿不到 session_token 时主动消费一次 callback：跟随到 chatgpt.com 主页，
-        服务器会 Set-Cookie session-token。
-        """
+        """完成 ChatGPT 回调请求，会话有效性由 get_auth_session 确认。"""
         self._guard_phone_verification()
-        if not callback_url or "code=" not in callback_url:
+        if not callback_url:
+            logger.warning("登录回调未就绪，未收到最终回调地址")
             return False
         try:
             current = callback_url
+            reached_callback = False
             for hop in range(8):
                 self._guard_phone_verification(continue_url=current)
+                target = urlparse(current)
+                if target.scheme != "https" or target.netloc not in {"auth.openai.com", "chatgpt.com"}:
+                    logger.warning("登录回调停止：目标地址不属于 ChatGPT 登录服务")
+                    return False
+                if self._is_mfa_challenge_state(continue_url=current):
+                    logger.warning("登录回调停止：服务端要求完成额外的身份验证")
+                    return False
+                if target.netloc == "chatgpt.com" and target.path == "/api/auth/callback/openai":
+                    if not parse_qs(target.query).get("code"):
+                        logger.warning("登录回调被拒绝或未收到授权码")
+                        return False
+                    reached_callback = True
                 resp = self.session.get(
                     current,
                     headers={
@@ -2868,27 +3083,27 @@ class AuthFlow(PhoneRegisterMixin):
                 )
                 self._trace_http(f"consume_callback_hop_{hop+1}", resp)
                 self._guard_phone_verification(continue_url=str(getattr(resp, "url", "") or ""))
-                self._guard_phone_verification(continue_url=resp.headers.get("Location", ""))
+                location = (resp.headers.get("Location", "") or "").strip()
+                self._guard_phone_verification(continue_url=location)
+                if resp.status_code >= 400:
+                    logger.warning("登录回调请求未通过（HTTP %s）", resp.status_code)
+                    return False
                 if resp.status_code not in (301, 302, 303, 307, 308):
                     break
-                loc = (resp.headers.get("Location", "") or "").strip()
-                if not loc:
-                    break
-                if loc.startswith("/"):
-                    loc = urljoin(current, loc)
-                current = loc
-                # 已到 chatgpt.com 主页就够
-                parsed = urlparse(current)
-                if "chatgpt.com" in (parsed.netloc or "") and "/api/auth/callback" not in current:
-                    # 再 GET 一下主页，让 cookie 全部落地
-                    try:
-                        self.session.get(current, timeout=20, allow_redirects=True)
-                    except Exception:
-                        pass
-                    break
-            return bool(self.session.cookies.get("__Secure-next-auth.session-token", ""))
-        except Exception as e:
-            logger.warning(f"消费 callback 失败: {e}")
+                if not location:
+                    logger.warning("登录回调跳转缺少目标地址（HTTP %s）", resp.status_code)
+                    return False
+                current = urljoin(current, location)
+            else:
+                logger.warning("登录回调跳转次数超出上限")
+                return False
+
+            if not reached_callback:
+                logger.warning("登录跳转结束但未到达最终回调（HTTP %s）", resp.status_code)
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("登录回调处理异常（%s）", type(exc).__name__)
             return False
 
     # ── 完整注册流程 ──
@@ -3258,7 +3473,12 @@ class AuthFlow(PhoneRegisterMixin):
         return self.result
 
     # ── 纯协议已有账号登录流程（目标：拿 callback/session/refresh） ──
-    def run_protocol_login(self, mail_provider: MailProvider, email: str, password: str = "") -> AuthResult:
+    def run_protocol_login(
+        self,
+        mail_provider: Optional[MailProvider],
+        email: str,
+        password: str = "",
+    ) -> AuthResult:
         """
         纯协议登录（不创建随机邮箱）：
         - 适配 passwordless / login_password 两类已有账号入口
@@ -3298,10 +3518,21 @@ class AuthFlow(PhoneRegisterMixin):
             else:
                 logger.info("协议登录：调用方没给密码、库里也没有，用默认规则猜一个试试")
 
+        if login_password and not str(self.result.totp_secret or "").strip():
+            load_credentials = getattr(self, "_account_callback", None)
+            if callable(load_credentials):
+                try:
+                    credentials = load_credentials(email) or {}
+                    loaded_totp = str(credentials.get("totp_secret") or "").strip()
+                    if loaded_totp:
+                        self.result.totp_secret = loaded_totp
+                except Exception as exc:
+                    logger.warning("读取账号 TOTP 密钥失败: %s", exc)
+
         csrf_token = self.get_csrf_token()
         auth_url = self.get_auth_url(csrf_token, email=email)
         device_id = self.auth_oauth_init(auth_url)
-        sentinel = self.get_sentinel_token(device_id)
+        sentinel = ""
 
         continue_url = ""
         try:
@@ -3314,10 +3545,62 @@ class AuthFlow(PhoneRegisterMixin):
         prefer_login_screen_first = str(
             self._get_env("LOCALAUTH_EXISTING_LOGIN_USE_LOGIN_HINT", "1")
         ).lower() in ("1", "true", "yes", "on")
+        mfa_completed = False
+        current_step: dict = {}
+        allow_email_otp_fallback = bool(
+            mail_provider is not None
+            and self._env_flag("PROTOCOL_LOGIN_ALLOW_EMAIL_OTP_FALLBACK", "0")
+        )
+        has_totp_secret = bool(str(self.result.totp_secret or "").strip())
+        credential_only = bool(
+            login_password
+            and has_totp_secret
+            and not allow_email_otp_fallback
+        )
+        # 有密码 + TOTP 时优先直接打开密码页；即使允许邮箱兜底，也要先试
+        # 密码 + 2FA，失败后再走邮箱 OTP，避免 OpenAI 先发邮箱码时直接跳过
+        # 本可成功的密码登录。
+        prefer_direct_password = bool(login_password and has_totp_secret)
+        direct_password_step = False
+        password_failure = ""
 
-        if prefer_login_screen_first:
+        if prefer_direct_password:
+            try:
+                login_step = self._try_direct_password_login(
+                    login_password,
+                    referer=str(
+                        getattr(self, "_last_auth_landing_url", "") or ""
+                    ),
+                )
+            except Exception as e:
+                if not allow_email_otp_fallback:
+                    raise RuntimeError(
+                        "密码登录未完成（仅允许密码 + TOTP，"
+                        f"未回退邮箱验证码）: {e}"
+                    ) from e
+                # 直连密码页失败不代表号不能密码登录。继续走 login 分支，
+                # 让服务端先把 email_otp_verification 页面状态建出来；后面
+                # 再从这个状态切一次密码页，确实不行才读邮箱。
+                logger.warning(
+                    "直连密码页失败，继续走登录分支: %s",
+                    e,
+                )
+            else:
+                if isinstance(login_step, dict):
+                    direct_password_step = True
+                    current_step = login_step
+                    page_type = (self._extract_page_type(login_step) or "").lower()
+                    continue_url = self._normalize_continue_url(
+                        self._extract_continue_url_from_step(login_step)
+                    )
+                    logger.info(
+                        "登录分支: 已绕过 email_otp_verification，直接命中密码页"
+                    )
+
+        if not direct_password_step and prefer_login_screen_first:
             try:
                 logger.info("已有账号协议登录：优先走 login screen_hint 探测 password/otp 分支")
+                sentinel = self.get_sentinel_token(device_id)
                 login_step = self.authorize_continue(
                     email=email,
                     sentinel_token=sentinel,
@@ -3325,6 +3608,7 @@ class AuthFlow(PhoneRegisterMixin):
                     referer="https://auth.openai.com/log-in",
                     trace_step="authorize_continue_login_protocol",
                 )
+                current_step = login_step if isinstance(login_step, dict) else {}
                 page_type = (self._extract_page_type(login_step) or "").lower()
                 continue_url = self._normalize_continue_url(
                     self._extract_continue_url_from_step(login_step)
@@ -3340,44 +3624,63 @@ class AuthFlow(PhoneRegisterMixin):
                     # 命中已有账号 password 路径：标记之，让 kickoff_otp_delivery 走 resend
                     # 分支（避免 send_passwordless_otp 把 state 弄坏 → wrong_email_otp_code）
                     self._is_existing_account = True
+                    self.get_sentinel_token(
+                        device_id,
+                        flow="password_verify",
+                    )
                     login_resp = self.login_password_verify(login_password)
+                    current_step = login_resp if isinstance(login_resp, dict) else {}
                     page_type = (self._extract_page_type(login_resp) or "").lower()
                     continue_url = self._normalize_continue_url(
                         self._extract_continue_url_from_step(login_resp)
                     )
 
-                    # mfa-challenge 分支（密码验证后需要 TOTP 2FA）
-                    if self._is_mfa_challenge_state(page_type, continue_url):
-                        totp_secret = (self.result.totp_secret or "").strip()
-                        if not totp_secret and self._account_callback:
-                            # 从数据库加载凭证
-                            try:
-                                cred = self._account_callback(email)
-                                if cred and cred.get("totp_secret"):
-                                    totp_secret = cred["totp_secret"]
-                                    self.result.totp_secret = totp_secret
-                                    logger.info("已从数据库加载 totp_secret")
-                            except Exception as e:
-                                logger.warning(f"account_callback 异常: {e}")
-                        if not totp_secret:
-                            logger.warning("进入 mfa-challenge 但没有 totp_secret，无法继续")
-                        else:
-                            challenge_id = continue_url.split("/")[-1] if "/mfa-challenge/" in continue_url else ""
-                            if challenge_id:
-                                totp_code = _totp_now(totp_secret)
-                                logger.info(f"提交 TOTP 码进行 2FA 验证（challenge_id={challenge_id[:16]}...）")
-                                mfa_resp = self.submit_mfa_totp(totp_code, challenge_id)
-                                page_type = (self._extract_page_type(mfa_resp) or "").lower()
-                                continue_url = self._normalize_continue_url(
-                                    self._extract_continue_url_from_step(mfa_resp)
-                                )
-                            else:
-                                logger.warning("无法从 continue_url 提取 challenge_id")
-
                 elif page_type == "email_otp_verification" or "/email-verification" in (continue_url or ""):
                     logger.info("登录分支: email_otp_verification")
                     # 同上：authorize/continue 已 trigger 发码，kickoff_otp_delivery 必须只 resend。
                     self._is_existing_account = True
+                    if prefer_direct_password:
+                        password_referer = continue_url or str(
+                            getattr(self, "_last_auth_landing_url", "") or ""
+                        )
+                        try:
+                            password_step = self._try_direct_password_login(
+                                login_password,
+                                referer=password_referer,
+                            )
+                        except Exception as password_error:
+                            logger.warning(
+                                "从邮箱验证码页面切密码登录失败，继续读邮箱: %s",
+                                password_error,
+                            )
+                        else:
+                            if isinstance(password_step, dict):
+                                current_step = password_step
+                                page_type = (
+                                    self._extract_page_type(password_step) or ""
+                                ).lower()
+                                continue_url = self._normalize_continue_url(
+                                    self._extract_continue_url_from_step(
+                                        password_step
+                                    )
+                                )
+                                direct_password_step = True
+                                logger.info(
+                                    "登录分支: 已从邮箱验证码页面切到密码 + TOTP"
+                                )
+                    if (
+                        page_type == "email_otp_verification"
+                        or "/email-verification" in (continue_url or "")
+                    ):
+                        # 密码页尝试可能已经把 Sentinel 换成 password_verify；
+                        # 确定回到邮箱验证码后必须换回 authorize_continue。
+                        try:
+                            self.get_sentinel_token(device_id)
+                        except Exception as token_error:
+                            logger.warning(
+                                "回到邮箱验证码前刷新 Sentinel 失败: %s",
+                                token_error,
+                            )
                 else:
                     logger.info(
                         "login screen_hint 未直接命中已有账号完成态: page_type=%s continue_url=%s",
@@ -3385,16 +3688,86 @@ class AuthFlow(PhoneRegisterMixin):
                         (continue_url or "")[:180] or "(empty)",
                     )
             except Exception as e:
-                logger.warning(f"login screen_hint 探测失败，回退 signup 探测: {e}")
+                # 2FA 验证失败/缺少密钥时必须直接报错；不能回退到 signup 探测，
+                # 否则用户只会看到“账号不存在”这种误导信息。
+                if self._is_mfa_challenge_state(page_type, continue_url):
+                    raise RuntimeError(f"2FA 验证未完成: {e}") from e
+                if credential_only:
+                    raise RuntimeError(
+                        "登录切换失败（仅允许密码 + TOTP，"
+                        f"未读取邮箱验证码）: {e}"
+                    ) from e
+                if allow_email_otp_fallback and login_password:
+                    password_failure = str(e)
+                    logger.warning(
+                        "密码登录失败，按补 RT 配置改走邮箱验证码兜底: %s",
+                        e,
+                    )
+                    # 刚才的 Sentinel 是 password_verify 用途，发邮箱码前换回
+                    # authorize_continue，避免服务端按错误 flow 拒绝发码。
+                    try:
+                        self.get_sentinel_token(device_id)
+                    except Exception as token_error:
+                        logger.warning("发邮箱码前刷新 Sentinel 失败: %s", token_error)
+                    self._is_existing_account = True
+                    continue_url = ""
+                    page_type = ""
+                    mode = ""
+                else:
+                    logger.warning(f"login screen_hint 探测失败，回退 signup 探测: {e}")
                 continue_url = ""
                 page_type = ""
                 mode = ""
 
-        if not continue_url and page_type not in ("login_password", "email_otp_verification"):
+        if self._is_mfa_challenge_state(page_type, continue_url):
+            mfa_resp = self._complete_mfa_challenge(current_step, email)
+            mfa_completed = True
+            current_step = mfa_resp if isinstance(mfa_resp, dict) else {}
+            page_type = (self._extract_page_type(mfa_resp) or "").lower()
+            continue_url = self._normalize_continue_url(
+                self._extract_continue_url_from_step(mfa_resp)
+            )
+
+        workspace_path = urlsplit(continue_url or "").path.lower()
+        if page_type == "workspace" or workspace_path == "/workspace":
+            workspace_resp = self._select_workspace_if_needed(current_step)
+            current_step = workspace_resp if isinstance(workspace_resp, dict) else {}
+            page_type = (self._extract_page_type(workspace_resp) or "").lower()
+            continue_url = self._normalize_continue_url(
+                self._extract_continue_url_from_step(workspace_resp)
+            )
+
+        if mfa_completed and (not continue_url or "/email-verification" in continue_url):
+            continue_url = self._normalize_continue_url(
+                self._reauthorize_for_session(auth_url) or ""
+            )
+            if not continue_url or "/email-verification" in continue_url:
+                raise RuntimeError(
+                    "TOTP 2FA 已验证，但服务端仍要求邮箱验证码或没有返回登录回调"
+                )
+
+        if (
+            not mfa_completed
+            and not continue_url
+            and page_type not in ("login_password", "email_otp_verification")
+            and not password_failure
+        ):
+            if credential_only:
+                raise RuntimeError(
+                    "目标邮箱未命中密码登录分支；当前仅允许密码 + TOTP，"
+                    "已停止且不会探测注册或读取邮箱验证码"
+                )
+            if not sentinel:
+                sentinel = self.get_sentinel_token(device_id)
             is_new = self.signup(email, sentinel)
             if is_new:
+                if self._env_flag("PROTOCOL_LOGIN_NO_SIGNUP", "0"):
+                    raise RuntimeError(
+                        "目标邮箱在 OpenAI 上没有已有账号，已停止登录（不会自动注册新账号）"
+                    )
                 logger.warning("目标邮箱未命中已有账号分支，回退到注册链路")
                 self.register_password(email)
+                self._prime_otp_mail_provider(mail_provider)
                 otp_sent_at = time.time()
                 self.send_otp()
                 otp_code = mail_provider.wait_for_otp(
@@ -3412,7 +3785,18 @@ class AuthFlow(PhoneRegisterMixin):
             mode = (mode or self._existing_email_verification_mode or "").lower()
 
         if not continue_url or "/email-verification" in continue_url:
+            if credential_only or mail_provider is None:
+                raise RuntimeError(
+                    "服务端要求 email_otp_verification，但当前登录仅允许"
+                    "密码 + TOTP，已停止且不会读取邮箱验证码"
+                )
+            if password_failure:
+                logger.warning(
+                    "密码登录失败，正在用邮箱验证码继续补 RT: %s",
+                    password_failure,
+                )
             # 仍需 OTP：优先 resend 获取新码
+            self._prime_otp_mail_provider(mail_provider)
             otp_sent_at = time.time()
             resend_ok = self.kickoff_otp_delivery("protocol_need_otp")
             if not resend_ok and mode not in ("passwordless_signup", "passwordless_login"):
@@ -3430,6 +3814,7 @@ class AuthFlow(PhoneRegisterMixin):
             except RuntimeError as e:
                 if any(code in str(e) for code in ("401", "409")):
                     logger.warning(f"OTP 首次验证失败，重发重试: {e}")
+                    self._prime_otp_mail_provider(mail_provider)
                     otp_sent_at = time.time()
                     if not self.kickoff_otp_delivery("protocol_verify_retry"):
                         self.send_otp()
@@ -3442,6 +3827,20 @@ class AuthFlow(PhoneRegisterMixin):
                     self.fetch_client_auth_session_dump("post_verify_otp_retry_protocol")
                 else:
                     raise
+            otp_page_type = (self._extract_page_type(otp_resp) or "").lower()
+            otp_continue_url = self._normalize_continue_url(
+                self._extract_continue_url_from_step(otp_resp)
+            )
+            if self._is_mfa_challenge_state(otp_page_type, otp_continue_url):
+                otp_resp = self._complete_mfa_challenge(otp_resp, email)
+            workspace_path = urlsplit(
+                self._extract_continue_url_from_step(otp_resp) or ""
+            ).path.lower()
+            if (
+                self._extract_page_type(otp_resp) == "workspace"
+                or workspace_path == "/workspace"
+            ):
+                otp_resp = self._select_workspace_if_needed(otp_resp)
             continue_url = self._extract_continue_url_from_step(otp_resp)
             continue_url = self._normalize_continue_url(continue_url)
             if self._is_add_phone_state(page_type=self._extract_page_type(otp_resp), continue_url=continue_url):
@@ -3465,6 +3864,11 @@ class AuthFlow(PhoneRegisterMixin):
                 normalized = self._normalize_continue_url(final_url)
                 if normalized and normalized != final_url:
                     callback_url, final_url = self.follow_redirect_chain(normalized)
+
+        # 登录链同样需要先让 chatgpt.com 消费 callback，否则 NextAuth 不会
+        # Set-Cookie，后面的 get_auth_session 只能拿到空 session。
+        if (not refresh_only_mode) and callback_url:
+            self._consume_callback_for_session(callback_url)
 
         if not refresh_only_mode:
             self.get_auth_session()

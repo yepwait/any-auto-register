@@ -970,6 +970,7 @@ class PhoneCallbackController:
         self.completed = False
         self._verify_lock_acquired = False
         self._warned_off_whitelist = False
+        self._rejected_countries: set[str] = set()
 
     def _checkpoint(self) -> None:
         """把任务停止/跳过开关接进接码链路，避免停止后还在等码换号。"""
@@ -1052,9 +1053,11 @@ class PhoneCallbackController:
                 rows = provider.get_top_countries(service=self.service)
             except Exception as exc:
                 self.log(f"排名查询失败（{exc}），按勾选的原始顺序尝试")
-                return list(allowed)
+                return self._prefer_unrejected_countries(list(allowed))
             ranked = [str(r["country"]) for r in rows if str(r.get("country") or "") in allowed]
-            candidates = ranked + [c for c in allowed if c not in ranked]
+            candidates = self._prefer_unrejected_countries(
+                ranked + [c for c in allowed if c not in ranked]
+            )
             self.log(f"候选顺序: {','.join(candidates)}")
             return candidates or [SMS_DEFAULT_COUNTRY]
 
@@ -1084,6 +1087,18 @@ class PhoneCallbackController:
             raise RuntimeError("默认国家也在黑名单中，无法租号")
         return [fallback]
 
+    def _prefer_unrejected_countries(self, candidates: list[str]) -> list[str]:
+        """本轮被 OpenAI 拒过号的国家排到后面，避免反复租同一国号池。"""
+        if not candidates or not self._rejected_countries:
+            return candidates
+        fresh = [c for c in candidates if c not in self._rejected_countries]
+        if not fresh:
+            # 勾选的国家都被拒过一轮，清空记录再从头轮询
+            self._rejected_countries.clear()
+            return candidates
+        rejected = [c for c in candidates if c in self._rejected_countries]
+        return fresh + rejected
+
     def get_code(self, timeout: int = 180) -> str:
         """阶段 2：等待短信验证码。"""
         if not self.activation:
@@ -1106,6 +1121,10 @@ class PhoneCallbackController:
         return code
 
     def report_success(self) -> None:
+        if self.activation:
+            self._rejected_countries.discard(
+                str(getattr(self.activation, "country", "") or "").strip()
+            )
         if self.activation and self.provider and not self.completed:
             try:
                 self.provider.report_success(self.activation.activation_id)
@@ -1123,11 +1142,21 @@ class PhoneCallbackController:
                 pass
 
     def mark_send_succeeded(self) -> None:
+        if self.activation:
+            self._rejected_countries.discard(
+                str(getattr(self.activation, "country", "") or "").strip()
+            )
         if self.activation and self.provider:
             try:
                 self.provider.mark_send_succeeded(self.activation.activation_id)
             except Exception:
                 pass
+
+    def mark_country_rejected(self) -> None:
+        """OpenAI 拒收当前号码：本轮先避开这个国家，改试其它候选国家。"""
+        country = str(getattr(self.activation, "country", "") or "").strip()
+        if country:
+            self._rejected_countries.add(country)
 
     def mark_send_failed(self, reason: str = "") -> None:
         if self.activation and self.provider:

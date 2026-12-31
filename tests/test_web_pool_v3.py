@@ -2,8 +2,10 @@
 
 The projections below mirror the confirmed management API. In particular, v3
 never echoes an access token, uses backend_status/available for account state,
-and reports operation completion with a real boolean done field.
+and confirms imports through the returned receipt, not an input account ID.
 """
+import base64
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,6 +18,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from core import db
 from core.task_runtime import RegisterTaskControl
+from platforms.chatgpt import status_probe, token_refresh
 from services import chatgpt_web_pool as service
 from services.chatgpt_account_purpose import WEB_POOL_PURPOSE, credential_fingerprint
 
@@ -37,6 +40,8 @@ def isolated(monkeypatch):
     monkeypatch.setattr(service.config_store, "get_all", lambda: dict(saved))
     monkeypatch.setattr(service.config_store, "set_many", saved.update)
     monkeypatch.setattr(requests.Session, "request", Mock(side_effect=AssertionError("real HTTP forbidden")))
+    monkeypatch.setattr(token_refresh.cffi_requests.Session, "get", Mock(side_effect=AssertionError("real session HTTP forbidden")))
+    monkeypatch.setattr(status_probe.cffi_requests, "get", Mock(side_effect=AssertionError("real probe HTTP forbidden")))
     yield saved
     engine.dispose()
 
@@ -71,24 +76,6 @@ def imported(item=None, **changes):
     item = v3_item() if item is None else item
     return {"added": 1, "skipped": 0, "synced": 1, "updated_ids": [item["id"]],
             "removed_ids": [], "errors": [], "events": [], "items": [item], **changes}
-
-
-def updated(item=None, **changes):
-    item = v3_item(REMOTE_ID) if item is None else item
-    return {"updated": 1, "removed": 0, "updated_ids": [item["id"]],
-            "removed_ids": [], "errors": [], "events": [], "items": [item],
-            "item": item, **changes}
-
-
-def operation(*, done=True, stage=None, result=_DEFAULT, **changes):
-    return {
-        "total": 1, "processed": 1 if done is True else 0, "done": done,
-        "stage": stage or ("completed" if done is True else "syncing"),
-        "status_counts": {"正常": 1} if done is True else {}, "total_quota": 5,
-        "events": [], "error": "",
-        "result": (updated() if done is True else None) if result is _DEFAULT else result,
-        **changes,
-    }
 
 
 def local_account(config=None, *, token="new-web-at", state=None, email="same@example.invalid"):
@@ -159,48 +146,6 @@ def scripted_http(monkeypatch, responses):
         method, path, response = next(steps)
         assert (call["method"], call["path"]) == (method, path)
         return response
-
-    return mock_http(monkeypatch, handler)
-
-
-def install_clock(monkeypatch):
-    # Replace only the service's time reference, not Python's shared time module.
-    # monotonic itself does not advance wall time; only the mocked polling
-    # sleep does. Deadline checks may read it several times per request.
-    clock = SimpleNamespace(now=0.0)
-    clock.monotonic = lambda: clock.now
-    clock.sleep = Mock(side_effect=lambda seconds: setattr(clock, "now", clock.now + seconds))
-    monkeypatch.setattr(service, "time", clock)
-    return clock
-
-
-def resync_http(monkeypatch, *, update=_DEFAULT, sync=_DEFAULT, progresses=None,
-                detail=_DEFAULT, inventory=None):
-    install_clock(monkeypatch)
-    update = updated() if update is _DEFAULT else update
-    sync = {"progress_id": "op_1", "target_ids": [REMOTE_ID], "errors": []} if sync is _DEFAULT else sync
-    progresses = [operation()] if progresses is None else progresses
-    detail = {"item": v3_item(REMOTE_ID)} if detail is _DEFAULT else detail
-    progress_reads = 0
-
-    def handler(call):
-        nonlocal progress_reads
-        pair = call["method"], call["path"]
-        if pair == ("GET", "/api/accounts"):
-            return v3_page(inventory if inventory is not None else [v3_item(REMOTE_ID)])
-        if pair == ("POST", "/api/accounts/update"):
-            assert call["payload"] == {"id": REMOTE_ID, "access_token": "new-web-at"}
-            return update
-        if pair == ("POST", "/api/accounts/sync"):
-            assert call["payload"] == {"account_ids": [REMOTE_ID]}
-            return sync
-        if pair == ("GET", "/api/accounts/operations/op_1"):
-            value = progresses[min(progress_reads, len(progresses) - 1)]
-            progress_reads += 1
-            return value
-        if pair == ("GET", f"/api/accounts/{REMOTE_ID}"):
-            return detail
-        pytest.fail(f"unexpected request, including unsafe create during resync: {pair}")
 
     return mock_http(monkeypatch, handler)
 
@@ -490,185 +435,42 @@ def test_v3_import_readiness_uses_available_and_not_positive_quota(monkeypatch, 
     assert result["ready"] is available
 
 
-def test_resync_can_be_stopped_during_progress_without_losing_pending_state(monkeypatch):
-    from core.task_runtime import StopTaskRequested
+@pytest.mark.parametrize("old_id,uncertain", [(REMOTE_ID, False), ("stale-id", True), ("", False)])
+def test_resync_imports_directly_without_using_old_id(monkeypatch, old_id, uncertain):
     config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    calls = resync_http(monkeypatch, progresses=[operation(done=False)])
-    client = service.WebPoolClient(config)
-    def checkpoint():
-        if any(call["path"].startswith("/api/accounts/operations/") for call in calls):
-            raise StopTaskRequested()
-    client.checkpoint = checkpoint
-    with pytest.raises(StopTaskRequested):
-        service.upload_account(row.id, config, client)
-    assert sync_state(row.id)["needs_resync"]
-    assert sync_state(row.id)["uncertain"]
-    assert len(calls) == 3
-    assert client._operation_deadline is None
-
-
-def test_resync_updates_saved_id_then_waits_for_boolean_done_and_checks_detail(monkeypatch):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    calls = resync_http(monkeypatch, progresses=[operation(done=False), operation()])
-    result = service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert [(call["method"], call["path"]) for call in calls] == [
-        ("POST", "/api/accounts/update"), ("POST", "/api/accounts/sync"),
-        ("GET", "/api/accounts/operations/op_1"), ("GET", "/api/accounts/operations/op_1"),
-        ("GET", f"/api/accounts/{REMOTE_ID}"),
-    ]
-    assert result["ready"] is True
+    row = resync_account(config, remote_id=old_id, uncertain=uncertain)
+    calls = scripted_http(monkeypatch, [("POST", "/api/accounts", imported())])
+    assert service.upload_account(row.id, config, service.WebPoolClient(config))["ready"]
+    assert calls[0]["payload"]["accounts"] == [{"access_token": row.token, "email": row.email}]
     state = sync_state(row.id)
-    assert state["remote_id"] == REMOTE_ID
-    assert state["credential_fingerprint"] == credential_fingerprint("new-web-at")
-    assert state["needs_resync"] is False
-    assert service.pending_count(config) == 0
+    assert state["remote_id"] == "acct_new" and not state["needs_resync"]
+    assert state["credential_fingerprint"] == credential_fingerprint(row.token)
 
 
-def test_resync_still_runs_above_target_without_registering_or_creating(monkeypatch):
+def test_resync_above_target_without_registering(monkeypatch):
     config = settings(target_value=1)
     row = resync_account(config)
-    calls = resync_http(monkeypatch)
-    register = Mock()
-    result = run(config, register)
-    assert result.success == 1
-    assert result.registrations == 0
-    assert not result.errors
-    register.assert_not_called()
-    assert sync_state(row.id)["needs_resync"] is False
-    assert all(call["path"] != "/api/accounts" for call in calls if call["method"] == "POST")
-
-
-def test_uncertain_resync_reuses_saved_id_and_never_creates(monkeypatch):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config, uncertain=True)
-    calls = resync_http(monkeypatch)
-    result = service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert result["ready"] is True
-    assert calls[0]["path"] == "/api/accounts/update"
-    assert sync_state(row.id)["uncertain"] is False
-
-
-def test_imported_v3_record_without_remote_id_cannot_fall_back_to_create(monkeypatch):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config, remote_id="")
-    request = Mock(side_effect=AssertionError("no network allowed without stable ID"))
-    monkeypatch.setattr(requests.Session, "request", request)
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
-    request.assert_not_called()
-    assert sync_state(row.id)["needs_resync"] is True
-
-
-def test_false_done_ignores_success_like_status_and_keeps_polling(monkeypatch):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    calls = resync_http(monkeypatch, progresses=[
-        operation(done=False, status="completed"), operation(),
+    healthy = v3_page([v3_item()])
+    calls = scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", healthy), ("GET", "/api/accounts", healthy),
+        ("POST", "/api/accounts", imported()), ("GET", "/api/accounts", healthy),
     ])
-    assert service.upload_account(row.id, config, service.WebPoolClient(config))["ready"] is True
-    assert sum(call["path"].startswith("/api/accounts/operations/") for call in calls) == 2
+    result = run(config)
+    assert result.success == 1 and result.registrations == 0
+    assert len([entry for entry in calls if entry["method"] == "POST"]) == 1
+    assert not sync_state(row.id)["needs_resync"]
 
 
-@pytest.mark.parametrize("done", [None, "true", "false", 1, 0])
-def test_non_boolean_done_cannot_confirm_resync(monkeypatch, done):
-    config = settings(protocol="yukkcat_v3")
+def test_unconfirmed_resync_retains_local_pending_account_and_stops_registration(monkeypatch):
+    config = settings(target_value=10)
     row = resync_account(config)
-    resync_http(monkeypatch, progresses=[operation(done=done, status="completed", result=updated())])
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
+    scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", v3_page()), ("GET", "/api/accounts", v3_page()),
+        ("POST", "/api/accounts", requests.Timeout("not confirmed")),
+    ])
+    result = run(config)
+    assert result.retryable_failure and result.registrations == result.success == service.daily_used() == 0
     assert_pending_resync(row, config)
-
-
-@pytest.mark.parametrize("progress", [
-    pytest.param(operation(stage="failed"), id="failed-stage-with-done-true"),
-    pytest.param(operation(done=False, stage="failed", error="sync failed"), id="failed-operation"),
-    pytest.param(operation(error="sync failed"), id="completed-with-error"),
-    pytest.param(operation(done=False), id="timeout"),
-    pytest.param(operation(result=updated(updated_ids=["acct_other"])), id="wrong-result-id"),
-    pytest.param(operation(result=updated(removed_ids=[REMOTE_ID], removed=1)), id="removed-result"),
-    pytest.param(operation(result=None), id="missing-result"),
-])
-def test_failed_timeout_or_wrong_result_resync_preserves_pending_state(monkeypatch, progress):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    calls = resync_http(monkeypatch, progresses=[progress])
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert_pending_resync(row, config)
-    assert all(call["path"] != "/api/accounts" for call in calls if call["method"] == "POST")
-
-
-@pytest.mark.parametrize("changes", [
-    {"updated_ids": ["acct_other"]}, {"removed_ids": [REMOTE_ID], "removed": 1},
-    {"updated": True}, {"errors": [{"id": REMOTE_ID, "error": "update failed"}]},
-])
-def test_rejected_or_unconfirmed_update_cannot_reach_sync(monkeypatch, changes):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    calls = resync_http(monkeypatch, update=updated(**changes))
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert_pending_resync(row, config)
-    assert not any(call["path"] == "/api/accounts/sync" for call in calls)
-
-
-@pytest.mark.parametrize("changes", [
-    {"progress_id": ""}, {"target_ids": ["acct_other"]}, {"target_ids": []},
-    {"errors": [{"id": REMOTE_ID, "error": "not scheduled"}]},
-])
-def test_sync_ack_must_confirm_requested_id_before_polling(monkeypatch, changes):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    sync = {"progress_id": "op_1", "target_ids": [REMOTE_ID], "errors": [], **changes}
-    calls = resync_http(monkeypatch, sync=sync)
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert_pending_resync(row, config)
-    assert not any(call["path"].startswith("/api/accounts/operations/") for call in calls)
-
-
-@pytest.mark.parametrize("detail", [
-    {"item": v3_item("acct_other")}, {"items": [v3_item(REMOTE_ID)]}, {"item": None},
-])
-def test_detail_must_confirm_saved_id_even_when_email_matches(monkeypatch, detail):
-    config = settings(protocol="yukkcat_v3")
-    row = resync_account(config)
-    resync_http(monkeypatch, detail=detail)
-    with pytest.raises(service.PoolError):
-        service.upload_account(row.id, config, service.WebPoolClient(config))
-    assert_pending_resync(row, config)
-
-
-def test_completed_resync_with_mutation_errors_counts_no_success(monkeypatch):
-    config = settings(target_value=1)
-    row = resync_account(config)
-    resync_http(monkeypatch, progresses=[operation(result=updated(
-        errors=[{"id": REMOTE_ID, "error": "refresh failed"}],
-    ))])
-    register = Mock()
-    result = run(config, register)
-    assert result.success == result.registrations == 0
-    assert result.errors
-    assert sync_state(row.id)["remote_id"] == REMOTE_ID
-    assert sync_state(row.id)["ready"] is False
-    register.assert_not_called()
-    assert service.daily_used() == 0
-
-
-def test_failed_resync_counts_no_success_and_spends_no_registration_budget(monkeypatch):
-    config = settings(target_value=1)
-    row = resync_account(config)
-    resync_http(monkeypatch, progresses=[operation(done=False, stage="failed", error="offline")])
-    register = Mock()
-    result = run(config, register)
-    assert result.success == result.registrations == 0
-    assert result.errors
-    assert result.retryable_failure is True
-    assert_pending_resync(row, config)
-    register.assert_not_called()
-    assert service.daily_used() == 0
 
 
 def test_legacy_auto_detection_upload_and_quota_semantics_remain_compatible(monkeypatch):
@@ -711,3 +513,264 @@ def test_legacy_unknown_quota_still_fails_closed(monkeypatch):
         run(settings(), register)
     register.assert_not_called()
     assert service.daily_used() == 0
+
+
+def set_local(row, *, status=None, **overrides):
+    with Session(service.engine) as session:
+        stored = session.get(db.AccountModel, row.id)
+        if status is not None:
+            stored.status = status
+        stored.set_extra({**stored.get_extra(), **overrides})
+        session.add(stored)
+        session.commit()
+
+
+def recovery_auth(monkeypatch, *, session_status=200, profile_status=200,
+                  profile=_DEFAULT, access_token="recovered-at"):
+    session_http = Mock(return_value=SimpleNamespace(status_code=session_status, json=lambda: {"accessToken": access_token}))
+    profile = {"id": "user-1", "email": "same@example.invalid"} if profile is _DEFAULT else profile
+    profile_http = Mock(return_value=SimpleNamespace(status_code=profile_status, text=json.dumps(profile), headers={}))
+    monkeypatch.setattr(token_refresh.cffi_requests.Session, "get", session_http)
+    monkeypatch.setattr(status_probe.cffi_requests, "get", profile_http)
+    monkeypatch.setattr(token_refresh.TokenRefreshManager, "refresh_by_oauth_token", Mock(side_effect=AssertionError("OAuth forbidden")))
+    return session_http, profile_http
+
+
+def web_jwt(user_id="user-1", email="same@example.invalid", *, expiry=4_000_000_000, other_id=None):
+    claims = {
+        "exp": expiry,
+        "https://api.openai.com/auth": {"user_id": user_id, "chatgpt_user_id": other_id or user_id},
+        "https://api.openai.com/profile": {"email": email, "email_verified": True},
+    }
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
+@pytest.mark.parametrize("start,saved_id", [("invalid", "stale-id"), ("expired", ""), ("missing", None)])
+def test_recovery_saves_local_identity_before_import_without_remote_account_lookup(monkeypatch, start, saved_id):
+    config = settings(target_value=5)
+    token = web_jwt(expiry=1) if start == "expired" else "" if start == "missing" else web_jwt()
+    state = {"imported": True, "remote_id": saved_id, "ready": True} if saved_id is not None else None
+    row = local_account(config, token=token, state=state)
+    if start == "invalid":
+        set_local(row, status="invalid")
+    recovered = web_jwt(expiry=4_000_000_001)
+    auth, me = recovery_auth(monkeypatch, access_token=recovered)
+    healthy = v3_item("acct_recovered")
+    # Neither unrelated remote states nor a stale saved ID select local work.
+    remote = [v3_item("stale-id", available=False, backend_status="异常", status_reason_code="auth_invalid")]
+
+    def handler(call):
+        assert call["path"] == "/api/accounts"
+        if call["method"] == "GET":
+            return v3_page(remote)
+        assert call["method"] == "POST"
+        with Session(service.engine) as session:
+            assert session.get(db.AccountModel, row.id).token == recovered
+        assert sync_state(row.id)["auth_recovery"]["outcome"] == "verified"
+        assert call["payload"] == {"accounts": [{"access_token": recovered, "email": row.email}],
+                                   "sync_after_import": True, "return_items": True}
+        remote.append(healthy)
+        return imported(healthy)
+
+    calls = mock_http(monkeypatch, handler)
+    assert run(config).success == 1
+    assert service.daily_used() == 0
+    assert [call["method"] for call in calls] == ["GET", "POST", "GET"]
+    assert sync_state(row.id)["remote_id"] == "acct_recovered"
+    assert run(config).attempts == 0  # a stale prior local 401/status is not a new failure
+    auth.assert_called_once()
+    me.assert_called_once()
+    assert not any(value in str(service.last_snapshot(config)) for value in (row.email, "acct_recovered", "user-1"))
+
+
+def test_remote_abnormal_record_does_not_select_local_recovery(monkeypatch):
+    config = settings(target_value=5)
+    row = local_account(config, token=web_jwt(), state={"imported": True, "ready": True, "remote_id": REMOTE_ID})
+    abnormal = v3_item(REMOTE_ID, available=False, backend_status="异常", status_reason_code="auth_invalid")
+    other = v3_item("another", email="another@example.invalid", user_id="user-2")
+    calls = scripted_http(monkeypatch, [("GET", "/api/accounts", v3_page([abnormal, other]))])
+    auth, me = recovery_auth(monkeypatch)
+    assert run(config).attempts == 0
+    auth.assert_not_called()
+    me.assert_not_called()
+    assert len(calls) == 1 and sync_state(row.id)["ready"] is True
+
+
+@pytest.mark.parametrize("status", ["deleted", "banned", "deactivated", "wrong-target", "no-session"])
+def test_local_deleted_or_ineligible_accounts_are_not_retried_or_uploaded(monkeypatch, status):
+    config = settings(target_value=5)
+    row = local_account(config, token=web_jwt(expiry=1), state={"imported": True, "needs_resync": True})
+    if status == "deactivated":
+        set_local(row, chatgpt_local={"auth": {"state": "account_deactivated"}})
+    elif status == "wrong-target":
+        set_local(row, chatgpt_web_pool_target="different-target")
+    elif status == "no-session":
+        set_local(row, session_token="")
+    else:
+        set_local(row, status=status)
+    calls = scripted_http(monkeypatch, [("GET", "/api/accounts", v3_page([v3_item()]))])
+    auth, me = recovery_auth(monkeypatch)
+    assert run(config).attempts == 0
+    assert len(calls) == 1
+    auth.assert_not_called()
+    me.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["session-401", "no-at", "me-401", "deactivated", "session-429", "me-503", "identity"])
+def test_unusable_local_credentials_never_uploaded(monkeypatch, failure):
+    config = settings(target_value=5)
+    row = local_account(config, token=web_jwt(expiry=1))
+    profile = ( {"email": "wrong@example.invalid", "id": "user-1"} if failure == "identity"
+               else {"error": {"code": "account_deactivated"}} if failure == "deactivated" else _DEFAULT)
+    auth, _ = recovery_auth(monkeypatch, session_status={"session-401": 401, "session-429": 429}.get(failure, 200),
+                            access_token="" if failure == "no-at" else "recovered-at", profile=profile,
+                            profile_status={"me-401": 401, "me-503": 503, "deactivated": 403}.get(failure, 200))
+    calls = mock_http(monkeypatch, lambda call: v3_page([v3_item()]))
+    result = run(config)
+    assert result.success == result.registrations == service.daily_used() == 0
+    assert all(call["method"] == "GET" for call in calls)
+    with Session(service.engine) as session:
+        stored = session.get(db.AccountModel, row.id)
+        assert stored.token == row.token
+        assert (stored.status == "deleted") == (failure == "deactivated")
+    if failure in {"session-401", "no-at", "me-401", "deactivated"}:
+        assert not result.retryable_failure
+        assert run(config).attempts == 0
+        auth.assert_called_once()
+    else:
+        assert result.retryable_failure
+        assert run(config).retryable_failure
+        assert auth.call_count == 2
+
+
+def test_retry_after_unconfirmed_import_uses_same_verified_at_without_refresh(monkeypatch):
+    config = settings(target_value=5)
+    row = local_account(config, token="")
+    auth, me = recovery_auth(monkeypatch)
+    first = scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", v3_page()),
+        ("POST", "/api/accounts", requests.Timeout("private upstream response")),
+    ])
+    result = run(config)
+    assert result.retryable_failure and result.registrations == service.daily_used() == 0
+    assert "private upstream response" not in str(result)
+    assert sync_state(row.id)["auth_recovery"]["outcome"] == "verified"
+    with Session(service.engine) as session:
+        assert session.get(db.AccountModel, row.id).token == "recovered-at"
+    second = scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", v3_page()), ("POST", "/api/accounts", imported(skipped=1, added=0)),
+        ("GET", "/api/accounts", v3_page([v3_item()])),
+    ])
+    assert run(config).success == 1
+    assert first[-1]["payload"] == second[1]["payload"]
+    auth.assert_called_once()
+    assert me.call_count == 2
+
+
+def test_remote_read_failure_does_not_lose_local_recovery(monkeypatch):
+    config = settings(target_value=5)
+    row = local_account(config, token="")
+    recovery_auth(monkeypatch)
+    calls = scripted_http(monkeypatch, [("GET", "/api/accounts", (503, {}))])
+    with pytest.raises(service.PoolError, match="503"):
+        run(config)
+    assert [call["method"] for call in calls] == ["GET"]
+    assert sync_state(row.id)["auth_recovery"]["outcome"] == "verified"
+    with Session(service.engine) as session:
+        assert session.get(db.AccountModel, row.id).token == "recovered-at"
+    assert service.daily_used() == 0
+
+
+def test_unknown_quota_blocks_new_registration_after_local_recovery(monkeypatch):
+    config = settings(target_value=5)
+    local_account(config, token="")
+    recovery_auth(monkeypatch)
+    item = v3_item(unknown=True)
+    calls = scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", v3_page()), ("POST", "/api/accounts", imported(item)),
+        ("GET", "/api/accounts", v3_page([item])),
+    ])
+    with pytest.raises(service.QuotaUnavailable):
+        run(config)
+    assert len(calls) == 3 and service.daily_used() == 0
+
+
+def test_nonready_import_does_not_poison_verified_local_credentials_or_reimport_each_round(monkeypatch):
+    config = settings(target_value=5, max_attempts_per_run=1)
+    row = local_account(config, token="")
+    auth, _ = recovery_auth(monkeypatch)
+    item = v3_item(available=False, backend_status="异常")
+    scripted_http(monkeypatch, [
+        ("GET", "/api/accounts", v3_page()), ("POST", "/api/accounts", imported(item)),
+        ("GET", "/api/accounts", v3_page([item])),
+    ])
+    assert run(config).success == 0
+    state = sync_state(row.id)
+    assert not state["ready"] and "auth_recovery" not in state
+    healthy = v3_page([v3_item()])
+    scripted_http(monkeypatch, [("GET", "/api/accounts", healthy)])
+    assert run(config).attempts == 0
+    auth.assert_called_once()
+
+
+def test_local_probe_detects_revoked_unexpired_at_before_registration(monkeypatch):
+    config = settings(target_value=5)
+    old = web_jwt()
+    row = local_account(config, token=old, state={"imported": True, "ready": True})
+    timeline = []
+    fresh = web_jwt(expiry=4_000_000_001)
+
+    def probe(_url, *, headers, **kwargs):
+        token = headers["Authorization"].removeprefix("Bearer ")
+        timeline.append("probe-old" if token == old else "probe-fresh")
+        return SimpleNamespace(status_code=401 if token == old else 200,
+                               text=json.dumps({"id": "user-1", "email": row.email}), headers={})
+
+    def refresh(*args, **kwargs):
+        timeline.append("session")
+        return SimpleNamespace(status_code=200, json=lambda: {"accessToken": fresh})
+
+    def request(call):
+        assert call["path"] == "/api/accounts"
+        if call["method"] == "GET":
+            return v3_page([v3_item()] if "import" in timeline else [])
+        with Session(service.engine) as session:
+            assert session.get(db.AccountModel, row.id).token == fresh
+        timeline.append("import")
+        return imported()
+
+    monkeypatch.setattr(status_probe.cffi_requests, "get", probe)
+    monkeypatch.setattr(token_refresh.cffi_requests.Session, "get", refresh)
+    mock_http(monkeypatch, request)
+    assert service.check_quota(config)["available_accounts"] == 0 and timeline == []
+    assert run(config).success == 1 and service.daily_used() == 0
+    assert timeline == ["probe-old", "session", "probe-fresh", "import"]
+
+
+def test_healthy_probe_budget_rotates_and_does_not_resend_same_at(monkeypatch):
+    config = settings(target_value=5, max_attempts_per_run=2)
+    monkeypatch.setattr(service, "_LOCAL_PROBE_LIMIT", 1)
+    rows = [local_account(config, email=f"u{i}@example.invalid", token=web_jwt(f"user-{i+2}", f"u{i}@example.invalid"),
+                          state={"imported": True}) for i in range(2)]
+    for i, row in enumerate(rows):
+        with Session(service.engine) as session:
+            stored = session.get(db.AccountModel, row.id)
+            stored.user_id = f"user-{i+2}"
+            session.add(stored)
+            session.commit()
+    observed = []
+
+    def probe(_url, *, headers, **kwargs):
+        token = headers["Authorization"].removeprefix("Bearer ")
+        idx = next(i for i, row in enumerate(rows) if row.token == token)
+        observed.append(idx)
+        return SimpleNamespace(status_code=200, headers={}, text=json.dumps({"id": f"user-{idx+2}", "email": rows[idx].email}))
+
+    monkeypatch.setattr(status_probe.cffi_requests, "get", probe)
+    calls = mock_http(monkeypatch, lambda call: v3_page())
+    register = Mock(return_value=None)
+    assert run(config, register).registrations == 1
+    assert run(config, register).registrations == 1
+    assert observed == [0, 1]
+    assert all(call["method"] == "GET" for call in calls)

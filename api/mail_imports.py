@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query
 
+from services.mail_imports.schemas import MailImportSnapshotSource
 from services.mail_imports import (
     MailImportBatchDeleteRequest,
     MailImportDeleteRequest,
@@ -19,14 +20,16 @@ def list_mail_import_providers():
 @router.get("/snapshot")
 def get_mail_import_snapshot(
     provider_type: str = Query(alias="type"),
+    source: MailImportSnapshotSource = "",
     pool_dir: str = "",
     pool_file: str = "",
-    preview_limit: int = 100,
+    preview_limit: int = Query(default=100, ge=1, le=500),
 ):
     try:
         strategy = mail_import_registry.get(provider_type)
         request = MailImportSnapshotRequest(
             type=strategy.descriptor.type,
+            source=source,
             pool_dir=pool_dir,
             pool_file=pool_file,
             preview_limit=preview_limit,

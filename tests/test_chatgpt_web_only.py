@@ -128,7 +128,7 @@ def _prepare_registration(flow, *, is_new=True, otp_response=None):
 
 
 @pytest.mark.parametrize("flag", ["1", True, "true"])
-def test_web_only_forces_email_access_token_and_no_2fa(flag):
+def test_web_only_forces_email_access_token_but_keeps_2fa_switch(flag):
     extra = {
         "chatgpt_web_only": flag,
         "chatgpt_registration_mode": "refresh_token",
@@ -143,13 +143,13 @@ def test_web_only_forces_email_access_token_and_no_2fa(flag):
     )
     assert engine.mode == REGISTRATION_MODE_ACCESS_TOKEN_ONLY
     assert engine.register_flow == REGISTER_FLOW_EMAIL
-    assert engine.bind_2fa is False
+    assert engine.bind_2fa is True
     assert resolve_chatgpt_registration_mode(extra) == REGISTRATION_MODE_ACCESS_TOKEN_ONLY
     assert resolve_chatgpt_register_flow(extra) == REGISTER_FLOW_EMAIL
-    assert resolve_chatgpt_bind_2fa(extra) is False
+    assert resolve_chatgpt_bind_2fa(extra) is True
     adapter = build_chatgpt_registration_mode_adapter(extra)
     assert (adapter.mode, adapter.register_flow, adapter.bind_2fa) == (
-        REGISTRATION_MODE_ACCESS_TOKEN_ONLY, REGISTER_FLOW_EMAIL, False
+        REGISTRATION_MODE_ACCESS_TOKEN_ONLY, REGISTER_FLOW_EMAIL, True
     )
 
 
@@ -453,6 +453,73 @@ def test_web_metadata_preserves_mailbox_credentials_without_replacing_chatgpt_to
     assert account.extra["outlook_client_id"] == "mail-client"
     assert account.extra["outlook_password"] == "mail-pw"
     assert result.metadata == metadata
+
+
+def test_web_only_preserves_underlying_error_and_quarantines_poisoned_mailbox():
+    result = _result()
+    result.access_token = ""
+    engine = _engine()
+    raw_error = (
+        '创建账户失败: 400 - You tried signing in as "web@example.com" '
+        "using a password, which is not the authentication method you used during sign up."
+    )
+    flow = SimpleNamespace(
+        result=result,
+        _phone_verification_required=False,
+        _is_existing_account=False,
+        run_register=mock.Mock(side_effect=RuntimeError(raw_error)),
+    )
+    provider = SimpleNamespace(
+        account=engine.mailbox.account,
+        _mailbox=engine.mailbox,
+        mark_dead=mock.Mock(),
+    )
+    with mock.patch.object(engine, "_build_flow", return_value=flow), mock.patch.object(
+        engine, "_build_mail_provider", return_value=provider
+    ):
+        outcome = engine.run()
+
+    assert outcome.success is False
+    assert "Web-only 注册未取得 access_token" in outcome.error_message
+    assert "not the authentication method you used during sign up" in outcome.error_message
+    provider.mark_dead.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "error_message,should_quarantine",
+    [
+        ("密码登录失败: 401 - invalid password", True),
+        ("OTP 验证失败: 400 - invalid code", True),
+        ("authorize/continue 非 200: status=429 rate_limit_exceeded", False),
+        ("Request timed out", False),
+    ],
+)
+def test_existing_account_quarantine_skips_transient_errors(error_message, should_quarantine):
+    result = _result()
+    result.access_token = ""
+    engine = _engine()
+    flow = SimpleNamespace(
+        result=result,
+        _phone_verification_required=False,
+        _is_existing_account=True,
+        run_register=mock.Mock(side_effect=RuntimeError(error_message)),
+    )
+    provider = SimpleNamespace(
+        account=engine.mailbox.account,
+        _mailbox=engine.mailbox,
+        mark_dead=mock.Mock(),
+    )
+    with mock.patch.object(engine, "_build_flow", return_value=flow), mock.patch.object(
+        engine, "_build_mail_provider", return_value=provider
+    ):
+        outcome = engine.run()
+
+    assert outcome.success is False
+    assert error_message in outcome.error_message
+    if should_quarantine:
+        provider.mark_dead.assert_called_once()
+    else:
+        provider.mark_dead.assert_not_called()
 
 
 @pytest.mark.parametrize("late_error", [False, True])

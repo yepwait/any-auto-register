@@ -11,8 +11,12 @@ from core.config_store import config_store
 from services.chatgpt_account_state import (
     DELETED_ACCOUNT_STATUS,
     apply_chatgpt_status_policy,
+    filter_accounts_by_cleanup_status,
     filter_accounts_by_plus_status,
+    filter_accounts_by_quality_status,
     filter_accounts_by_sms_verified,
+    filter_accounts_by_two_factor_status,
+    split_filter_values,
 )
 from services.chatgpt_sync import update_account_model_cliproxy_sync
 
@@ -30,6 +34,9 @@ class BatchActionRequest(BaseModel):
     status: str = ""
     plus_status: str = ""
     sms_verified: str = ""
+    two_factor_status: str = ""
+    quality_status: str = ""
+    cleanup_status: str = ""
     params: dict = {}
 
 
@@ -86,7 +93,15 @@ def _apply_action_result(
     if isinstance(result.get("account_extra_patch"), dict):
         patch = result["account_extra_patch"]
         extra = acc_model.get_extra()
-        _merge_extra_patch(extra, patch)
+        if platform == "chatgpt" and action_id == "probe_local_status":
+            extra.update(patch)
+        else:
+            _merge_extra_patch(extra, patch)
+        if (
+            platform == "chatgpt" and action_id == "backfill_refresh_token"
+            and result.get("ok") and not result.get("account_deleted")
+        ):
+            extra.pop("chatgpt_local", None)
         acc_model.set_extra(extra)
         # 补 RT 顺带刷新的 access_token 只在补丁里，不走下面的 data 通道
         # （补丁字段直接落 extra，不能拿去当展示文案），这里单独同步一次
@@ -94,7 +109,7 @@ def _apply_action_result(
             acc_model.token = patch["access_token"]
         # 备注：单账号/批量补 RT 成功都要恢复主状态，不能只修批量任务入口；
         # 但 OpenAI 明说号已被删除/停用时改记 deleted，免得继续拿死号重试。
-        if platform == "chatgpt" and action_id == "backfill_refresh_token":
+        if platform == "chatgpt" and action_id in {"backfill_refresh_token", "login"}:
             if result.get("account_deleted"):
                 acc_model.status = DELETED_ACCOUNT_STATUS
             elif result.get("ok"):
@@ -194,8 +209,9 @@ def _resolve_batch_accounts(platform: str, body: BatchActionRequest, session: Se
         raise HTTPException(400, "请提供 account_ids，或指定 all_filtered=true")
 
     query = select(AccountModel).where(AccountModel.platform == platform)
-    if body.status:
-        query = query.where(AccountModel.status == body.status)
+    statuses = split_filter_values(body.status)
+    if statuses:
+        query = query.where(AccountModel.status.in_(statuses))
     if body.email:
         query = query.where(AccountModel.email.contains(body.email))
 
@@ -204,6 +220,12 @@ def _resolve_batch_accounts(platform: str, body: BatchActionRequest, session: Se
         rows = filter_accounts_by_plus_status(rows, body.plus_status)
     if body.sms_verified:
         rows = filter_accounts_by_sms_verified(rows, body.sms_verified)
+    if body.two_factor_status:
+        rows = filter_accounts_by_two_factor_status(rows, body.two_factor_status)
+    if body.quality_status:
+        rows = filter_accounts_by_quality_status(rows, body.quality_status)
+    if body.cleanup_status:
+        rows = filter_accounts_by_cleanup_status(rows, body.cleanup_status)
     if len(rows) > 1000:
         raise HTTPException(400, "单次最多处理 1000 个账号")
     return rows, []

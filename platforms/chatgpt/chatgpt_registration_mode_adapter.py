@@ -10,7 +10,7 @@ authorize 链换 refresh_token，``access_token_only`` 模式直接跳过（省�
 注册完再把邮箱池里的地址绑上去。两个维度可以任意组合。
 
 ``bind_2fa`` 是个独立开关：注册成功后顺手给账号绑一个 TOTP 双因素，密钥随号
-落库。默认关，因为绑上之后每次登录都要动态码。
+落库。Web 号池默认开启，其他入口按请求显式控制。
 """
 
 from __future__ import annotations
@@ -109,11 +109,8 @@ def resolve_chatgpt_register_flow(extra: Optional[dict]) -> str:
 def resolve_chatgpt_bind_2fa(extra: Optional[dict]) -> bool:
     """要不要在注册成功后顺手绑 TOTP 2FA。
 
-    默认关：绑上之后这个号的每次登录都要动态码，密钥又只下发一次，丢了就再也
-    登不进去。愿意承担这个代价的人自己在任务里勾。
+    Web-only 不再强制关闭；调用方（如 Web 号池）可以显式传入开关。
     """
-    if is_chatgpt_web_only(extra):
-        return False
     value = (extra or {}).get("chatgpt_bind_2fa")
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
@@ -144,14 +141,13 @@ class ChatGPTRegistrationModeAdapter:
         self.web_only = web_only
         self.mode = CHATGPT_REGISTRATION_MODE_ACCESS_TOKEN_ONLY if web_only else mode
         self.register_flow = CHATGPT_REGISTER_FLOW_EMAIL if web_only else register_flow
-        self.bind_2fa = False if web_only else bind_2fa
+        self.bind_2fa = bind_2fa
 
     def run(self, context: ChatGPTRegistrationContext) -> RegistrationResult:
         if is_chatgpt_web_only(context.extra_config):
             self.web_only = True
             self.mode = CHATGPT_REGISTRATION_MODE_ACCESS_TOKEN_ONLY
             self.register_flow = CHATGPT_REGISTER_FLOW_EMAIL
-            self.bind_2fa = False
         extra_config = dict(context.extra_config)
         if self.web_only:
             extra_config["chatgpt_web_only"] = "1"

@@ -4,6 +4,7 @@ import unittest
 from core.db import AccountModel
 from services.account_export import (
     EXPORT_FORMATS,
+    ExportFormatError,
     SEPARATOR,
     export_filename,
     list_export_formats,
@@ -85,6 +86,35 @@ class ExportFormatTests(unittest.TestCase):
         self.assertEqual(rows[0]["totp_secret"], SECRET)
         self.assertEqual(rows[0]["refresh_token"], "rt-1")
 
+    def test_cpa_json_matches_the_single_auth_file_payload(self):
+        payload = json.loads(render_accounts([_account()], "cpa_json"))
+
+        self.assertEqual(payload["type"], "codex")
+        self.assertEqual(payload["email"], "demo@example.com")
+        self.assertEqual(payload["access_token"], "at-1")
+        self.assertEqual(payload["refresh_token"], "rt-1")
+        self.assertEqual(payload["id_token"], "id-1")
+        self.assertIn("last_refresh", payload)
+
+    def test_sub2api_json_matches_the_single_create_account_payload(self):
+        payload = json.loads(render_accounts([_account()], "sub2api_json"))
+
+        self.assertEqual(payload["name"], "demo@example.com")
+        self.assertEqual(payload["platform"], "openai")
+        self.assertEqual(payload["type"], "oauth")
+        self.assertEqual(payload["credentials"]["access_token"], "at-1")
+        self.assertEqual(payload["credentials"]["refresh_token"], "rt-1")
+        self.assertEqual(payload["credentials"]["id_token"], "id-1")
+        self.assertEqual(payload["group_ids"], [2])
+
+    def test_target_specific_json_formats_reject_multiple_accounts(self):
+        accounts = [_account(), _account(email="other@example.com")]
+
+        for format_id in ("cpa_json", "sub2api_json"):
+            with self.subTest(format_id=format_id):
+                with self.assertRaises(ExportFormatError):
+                    render_accounts(accounts, format_id)
+
     def test_broken_extra_json_does_not_break_the_export(self):
         account = _account(extra_json="{not json")
         self.assertEqual(
@@ -109,6 +139,9 @@ class ExportFormatTests(unittest.TestCase):
         formats = {item["id"]: item for item in list_export_formats()}
         self.assertIn("email_pw_2fa", formats)
         self.assertEqual(formats["csv"]["extension"], "csv")
+        self.assertEqual(formats["cpa_json"]["max_accounts"], 1)
+        self.assertEqual(formats["sub2api_json"]["max_accounts"], 1)
+        self.assertIsNone(formats["json"]["max_accounts"])
         self.assertEqual(
             formats["email_pw_2fa"]["sample"],
             f"邮箱{SEPARATOR}密码{SEPARATOR}2FA 密钥",

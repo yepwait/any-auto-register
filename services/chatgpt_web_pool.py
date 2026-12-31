@@ -1,7 +1,7 @@
-"""chatgpt2api Web pool: authenticated quota reads and bounded, SMS-free refill.
+"""chatgpt2api Web pool: quota reads, scoped Session Token recovery and SMS-free refill.
 
-Contract: GET/POST /api/accounts in the local chatgpt2api deployment. Quota is
-image quota, not Codex quota. No refresh, re-login, deletion or generation calls.
+Quota is image quota, not Codex quota. Recovery never re-logs in, deletes an
+account, or calls a generation endpoint.
 """
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ import hashlib
 import json
 import threading
 import time
+from types import SimpleNamespace
 from typing import Callable, Literal
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit
 
 import requests
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -21,12 +22,20 @@ from sqlmodel import Session, select
 from core.config_store import config_store
 from core.db import AccountModel, engine
 from core.task_runtime import SkipCurrentAttemptRequested, StopTaskRequested
+from platforms.chatgpt.status_probe import _decode_jwt_payload
 from services.account_locks import get_account_lock
 from services.chatgpt_account_purpose import is_web_pool_account, web_access_token, credential_fingerprint
+from services.chatgpt_account_state import (
+    DELETED_ACCOUNT_STATUS, INVALID_ACCOUNT_STATUS, NORMAL_ACCOUNT_STATUSES, is_account_deactivated_message,
+)
+from services.chatgpt_sync import _merge_account_credentials
 
 SOURCE = "chatgpt_web_pool"
 REGISTER_SOURCE = "chatgpt_web_pool_register"
 PREFIX = "chatgpt_web_pool_"
+_RECOVERABLE_LOCAL_STATUSES = NORMAL_ACCOUNT_STATUSES | {INVALID_ACCOUNT_STATUS, "expired"}
+_LOCAL_PROBE_TTL_SECONDS = 3600
+_LOCAL_PROBE_LIMIT = 10
 _budget_lock = threading.Lock()
 
 
@@ -54,6 +63,7 @@ class WebPoolSettings(BaseModel):
     delay_seconds: float = Field(default=5, ge=0, le=3600, allow_inf_nan=False)
     request_timeout: int = Field(default=60, ge=5, le=180)
     protocol: Literal["auto", "legacy", "yukkcat_v3"] = "auto"
+    bind_2fa: bool = True
 
     @model_validator(mode="after")
     def validate_thresholds(self):
@@ -165,7 +175,7 @@ def parse_v3_items(data) -> list[dict]:
         raise PoolError("远端 v3 账号列表格式不兼容")
     result = []
     for item in data["items"]:
-        if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
             raise PoolError("远端 v3 账号缺少稳定 ID")
         status = item.get("backend_status")
         if status not in {"正常", "限流", "异常", "禁用"}:
@@ -202,25 +212,18 @@ class WebPoolClient:
         self.settings = settings
         self._protocol = settings.protocol
         self.checkpoint: Callable[[], None] = lambda: None
-        self._operation_deadline: float | None = None
 
     def _request(self, method: str, payload=None, *, path: str = "/api/accounts") -> dict:
         # Never follow redirects with account credentials. Ignore process-level
         # proxy/netrc: the explicitly configured management server is the target.
         self.checkpoint()
-        timeout = float(self.settings.request_timeout)
-        if self._operation_deadline is not None:
-            remaining = self._operation_deadline - time.monotonic()
-            if remaining <= 0:
-                raise PoolError("远端操作超过本轮超时，保留本地账号待复核")
-            timeout = min(timeout, remaining)
         try:
             with requests.Session() as session:
                 session.trust_env = False
                 response = session.request(
                     method, self.settings.base_url + path,
                     headers={"Authorization": f"Bearer {self.settings.admin_token}", "Accept": "application/json"},
-                    json=payload, timeout=timeout, allow_redirects=False,
+                    json=payload, timeout=self.settings.request_timeout, allow_redirects=False,
                 )
                 if response.status_code in {401, 403}:
                     raise PoolError("chatgpt2api 管理员鉴权失败，未执行后续注册")
@@ -320,8 +323,7 @@ class WebPoolClient:
     def find_imported(self, account: AccountModel) -> dict | None:
         """Reconcile uncertain POSTs by token or stable identity before reimport."""
         if self._protocol == "yukkcat_v3":
-            # v3 deliberately hides tokens; an ID/email alone does not prove that
-            # new credentials arrived. Reapply by stable ID and sync idempotently.
+            # Re-submit the exact same AT; v3 deduplicates its token fingerprint.
             return None
         extra = account.get_extra()
         token = str(extra.get("access_token") or extra.get("accessToken") or account.token or "").strip()
@@ -352,47 +354,8 @@ class WebPoolClient:
                 raise PoolError("远端 v3 返回无效账号 ID")
 
     def _upload_v3(self, account: AccountModel, token: str) -> dict:
-        state = (account.get_extra().get("sync_statuses") or {}).get("chatgpt2api") or {}
-        remote_id = str(state.get("remote_id") or "").strip()
-        if state.get("imported") and not remote_id:
-            raise PoolError("旧同步记录没有远端 ID，无法安全更新 v3 凭证；请先核对远端账号映射")
-        if remote_id:
-            # Stable management ID prevents AT rotation from creating another row.
-            data = self._request("POST", {"id": remote_id, "access_token": token}, path="/api/accounts/update")
-            self._validate_v3_mutation(data, ("updated", "removed"))
-            if data["updated_ids"] != [remote_id] or data["removed_ids"] or data["errors"] or data["updated"] != 1:
-                raise PoolError("远端 v3 凭证更新未确认或账号已移除")
-            # /update only persists credentials; follow with a sync of this ID.
-            operation = self._request("POST", {"account_ids": [remote_id]}, path="/api/accounts/sync")
-            progress_id = str(operation.get("progress_id") or "").strip()
-            if (not progress_id or operation.get("target_ids") != [remote_id] or
-                    not isinstance(operation.get("errors"), list) or operation["errors"]):
-                raise PoolError("远端 v3 同步未确认目标或进度 ID，保留待复核")
-            deadline = time.monotonic() + self.settings.request_timeout
-            self._operation_deadline = deadline
-            while time.monotonic() < deadline:
-                self.checkpoint()
-                progress = self._request("GET", path="/api/accounts/operations/" + quote(progress_id, safe=""))
-                if type(progress.get("done")) is not bool:
-                    raise PoolError("远端 v3 同步进度缺少有效完成标记")
-                if progress.get("error") or str(progress.get("stage") or "").lower() in {"failed", "error", "cancelled"}:
-                    raise PoolError("远端 v3 同步失败，保留待复核")
-                if progress["done"]:
-                    result = progress.get("result")
-                    if not isinstance(result, dict):
-                        raise PoolError("远端 v3 同步完成但结果缺失")
-                    # Completion uses done, never a guessed status string. A
-                    # receipt for another account is not confirmation of ours.
-                    self._validate_v3_mutation(result, ())
-                    if result["updated_ids"] != [remote_id] or result["removed_ids"] or result["errors"]:
-                        raise PoolError("远端 v3 同步后目标未确认、已移除或失败")
-                    detail = self._request("GET", path="/api/accounts/" + quote(remote_id, safe=""))
-                    item = detail.get("item")
-                    if not isinstance(item, dict):
-                        raise PoolError("远端 v3 账号详情缺失")
-                    return self._v3_confirmation(parse_v3_items({"items": [item]}), remote_id, [])
-                time.sleep(0.5)
-            raise PoolError("远端 v3 同步超时，账号已留在本地待复核")
+        # Chat2API owns abnormal-account cleanup. The local uploader never
+        # looks up or edits a remote record by ID; IDs here only confirm receipts.
         data = self._request("POST", {"accounts": [{"access_token": token, "email": account.email}],
                                       "sync_after_import": True, "return_items": True})
         self._validate_v3_mutation(data, ("added", "skipped", "synced"))
@@ -410,10 +373,7 @@ class WebPoolClient:
         if not token:
             raise PoolError("本地账号缺少 Web access_token，不能上传")
         if self._protocol == "yukkcat_v3":
-            try:
-                return self._upload_v3(account, token)
-            finally:
-                self._operation_deadline = None
+            return self._upload_v3(account, token)
         # Deliberately do not send password, mailbox credentials, RT, cookies or
         # global configuration. chatgpt2api accepts access_token-only imports.
         data = self._request("POST", {"accounts": [{"access_token": token, "email": account.email}]})
@@ -448,6 +408,13 @@ def check_quota(settings: WebPoolSettings) -> dict:
     return snapshot
 
 
+def _known_quota_lower_bound(snapshot: dict) -> int | None:
+    if snapshot.get("quota_known") is not False:
+        return None
+    value = snapshot.get("known_remaining_quota")
+    return None if value is None else _quota(value)
+
+
 def _target_measure(settings: WebPoolSettings, snapshot: dict) -> int:
     key = "remaining_quota" if settings.target_mode == "quota" else "available_accounts"
     value = snapshot.get(key)
@@ -457,11 +424,245 @@ def _target_measure(settings: WebPoolSettings, snapshot: dict) -> int:
 
 
 def target_reached(settings: WebPoolSettings, snapshot: dict) -> bool:
+    if settings.target_mode == "quota":
+        known = _known_quota_lower_bound(snapshot)
+        if known is not None and known >= settings.target_value:
+            return True
     return _target_measure(settings, snapshot) >= settings.target_value
 
 
 def should_start_refill(settings: WebPoolSettings, snapshot: dict) -> bool:
+    if settings.target_mode == "quota":
+        known = _known_quota_lower_bound(snapshot)
+        if known is not None and known >= settings.start_threshold:
+            return False
     return _target_measure(settings, snapshot) < settings.start_threshold
+
+
+def _web_sync(extra: dict) -> dict:
+    return (extra.get("sync_statuses") or {}).get("chatgpt2api") or {}
+
+
+def _recovery_scope(row: AccountModel, extra: dict, settings: WebPoolSettings) -> bool:
+    return (row.platform == "chatgpt" and is_web_pool_account(extra)
+            and extra.get("chatgpt_web_pool_target") == settings.target_id
+            and _web_sync(extra).get("target_id") in (None, "", settings.target_id))
+
+
+def _normalized_email(value) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _stable_user(value) -> str:
+    value = str(value or "").strip()
+    return value if value.startswith("user-") and len(value) > 5 else ""
+
+
+def _jwt_identity(claims: dict) -> tuple[str, str]:
+    auth = claims.get("https://api.openai.com/auth") or {}
+    profile = claims.get("https://api.openai.com/profile") or {}
+    ids = {_stable_user(auth.get(name)) for name in ("user_id", "chatgpt_user_id")} - {""} if isinstance(auth, dict) else set()
+    if len(ids) > 1:
+        raise PoolError("Web 凭证的用户身份字段冲突，保留待复核")
+    email = _normalized_email(profile.get("email")) if isinstance(profile, dict) and profile.get("email_verified") is not False else ""
+    return next(iter(ids), ""), email
+
+
+def _recovery_material(row: AccountModel, extra: dict, settings: WebPoolSettings) -> tuple[str, str, str]:
+    state = _web_sync(extra)
+    session_token = str(extra.get("session_token") or extra.get("sessionToken") or "").strip()
+    fingerprint = credential_fingerprint(web_access_token(extra, row.token))
+    session_fingerprint = credential_fingerprint(session_token)
+    key = credential_fingerprint(json.dumps([settings.target_id, fingerprint, session_fingerprint]))
+    marker = state.get("auth_recovery") or {}
+    return session_token, key, marker.get("outcome", "") if marker.get("key") == key else ""
+
+
+def _locally_deactivated(extra: dict) -> bool:
+    probe = extra.get("chatgpt_local") or {}
+    for name in ("auth", "codex"):
+        part = probe.get(name) or {}
+        if part.get("state") == "account_deactivated" or is_account_deactivated_message(part.get("error_code"), part.get("message")):
+            return True
+    return False
+
+
+def _recovery_eligible(row: AccountModel, extra: dict, settings: WebPoolSettings) -> bool:
+    return (_recovery_scope(row, extra, settings)
+            and row.status in _RECOVERABLE_LOCAL_STATUSES
+            and not _locally_deactivated(extra)
+            and bool(_recovery_material(row, extra, settings)[0]))
+
+
+def _local_auth_observation(row: AccountModel, extra: dict) -> tuple[bool, str]:
+    probe = extra.get("chatgpt_local") or {}
+    auth = probe.get("auth") or {}
+    failed = (row.status in {INVALID_ACCOUNT_STATUS, "expired"}
+              or auth.get("http_status") == 401
+              or auth.get("state") in {"unauthorized", "access_token_invalidated", "missing_access_token"})
+    # Web verification doesn't overwrite shared Codex state. Only suppress the
+    # same historical failure; a newer local probe or changed AT can reopen it.
+    observed = [row.status, auth.get("state"), auth.get("http_status"), auth.get("checked_at"),
+                probe.get("checked_at"), credential_fingerprint(web_access_token(extra, row.token))]
+    return failed, credential_fingerprint(json.dumps(observed))
+
+
+def _local_recovery_needed(row: AccountModel, extra: dict, settings: WebPoolSettings) -> bool:
+    token = web_access_token(extra, row.token)
+    expiry = _decode_jwt_payload(token).get("exp")
+    failed, observation = _local_auth_observation(row, extra)
+    return (not token or (type(expiry) in (int, float) and expiry <= datetime.now(timezone.utc).timestamp())
+            or (failed and _web_sync(extra).get("local_auth_verified_observation") != observation)
+            or _recovery_material(row, extra, settings)[2] in {"verified", "rejected"})
+
+
+def _next_recovery(settings: WebPoolSettings, attempted: set[int], *, probe_existing: bool) -> tuple[int, bool] | None:
+    with Session(engine) as session:
+        rows = session.exec(select(AccountModel).where(AccountModel.platform == "chatgpt")
+                            .where(AccountModel.status.in_(_RECOVERABLE_LOCAL_STATUSES)).order_by(AccountModel.id)).all()
+    due: list[tuple[float, int]] = []
+    now = datetime.now(timezone.utc).timestamp() if probe_existing else 0
+    for row in rows:
+        extra = row.get_extra()
+        if row.id in attempted or not _recovery_eligible(row, extra, settings):
+            continue
+        if _recovery_material(row, extra, settings)[2] == "rejected":
+            continue
+        if _local_recovery_needed(row, extra, settings):
+            return int(row.id), False
+        state = _web_sync(extra)
+        if probe_existing and state.get("imported"):
+            # Older imports can contain an unexpired but revoked JWT. Check a
+            # bounded number only when the pool has a gap; no remote ID needed.
+            expiry = _decode_jwt_payload(web_access_token(extra, row.token)).get("exp")
+            checked = state.get("local_auth_checked_ts")
+            checked = checked if type(checked) in (int, float) else 0
+            if type(expiry) in (int, float) and now - checked >= _LOCAL_PROBE_TTL_SECONDS:
+                due.append((checked, int(row.id)))
+    return (min(due)[1], True) if due else None
+
+
+def _save_auth_recovery(account_id: int, settings: WebPoolSettings, key: str,
+                        outcome: str, *, access_token: str = "") -> None:
+    with Session(engine) as session:
+        row = session.get(AccountModel, account_id)
+        if row is None:
+            raise PoolError("本地待恢复账号已删除")
+        extra = row.get_extra()
+        if (not _recovery_eligible(row, extra, settings)
+                or _recovery_material(row, extra, settings)[1] != key):
+            raise PoolError("Web 恢复期间本地账号、目标映射或凭证已变更，保留待复核")
+        if access_token:
+            _merge_account_credentials(row, SimpleNamespace(access_token=access_token))
+            extra = row.get_extra()
+            _, key, _ = _recovery_material(row, extra, settings)
+        state = extra.setdefault("sync_statuses", {}).setdefault("chatgpt2api", {})
+        state["target_id"] = settings.target_id
+        if access_token:
+            _, state["local_auth_verified_observation"] = _local_auth_observation(row, extra)
+            state["local_auth_checked_ts"] = datetime.now(timezone.utc).timestamp()
+        if outcome:
+            state["auth_recovery"] = {"key": key, "outcome": outcome}
+            state["ready"] = False
+            if outcome == "deactivated":
+                row.status = DELETED_ACCOUNT_STATUS
+        else:
+            state.pop("auth_recovery", None)
+        row.set_extra(extra)
+        row.updated_at = datetime.now(timezone.utc)
+        session.add(row)
+        session.commit()
+
+
+def _recover_account(account_id: int, settings: WebPoolSettings, client: WebPoolClient, *,
+                     probe_existing: bool, sync: bool) -> dict | None:
+    from platforms.chatgpt.status_probe import _probe_backend_me
+    from platforms.chatgpt.token_refresh import TokenRefreshManager
+
+    def measure(token):
+        client.checkpoint()
+        try:
+            return _probe_backend_me(token, proxy=None)
+        except Exception as exc:
+            raise PoolError(f"Web 凭证校验请求失败（{type(exc).__name__}），保留待重试") from None
+
+    def deactivated(probe):
+        return is_account_deactivated_message(probe.error_code, probe.message)
+
+    with get_account_lock(account_id):
+        with Session(engine) as session:
+            row = session.get(AccountModel, account_id)
+        if row is None:
+            return None
+        extra = row.get_extra()
+        if not _recovery_eligible(row, extra, settings):
+            return None
+        session_token, key, outcome = _recovery_material(row, extra, settings)
+        if outcome == "rejected" or (not probe_existing and not _local_recovery_needed(row, extra, settings)):
+            return None
+        current_at = web_access_token(extra, row.token)
+        probe = None
+        access_token = ""
+        if (probe_existing or outcome == "verified") and current_at:
+            access_token = current_at
+            probe = measure(access_token)
+            if deactivated(probe):
+                _save_auth_recovery(account_id, settings, key, "deactivated")
+                return None
+            if probe.status_code == 401:
+                probe = None
+        if probe is None:
+            client.checkpoint()
+            refreshed = TokenRefreshManager().refresh_by_session_token(session_token)
+            access_token = str(refreshed.access_token or "").strip() if refreshed.success else ""
+            if not access_token:
+                if refreshed.error_message in {"Session token 刷新失败: HTTP 401", "Session token 刷新失败: 未找到 accessToken"}:
+                    _save_auth_recovery(account_id, settings, key, "rejected")
+                    return None
+                raise PoolError("Web Session Token 刷新未得到明确结果，保留待重试")
+            probe = measure(access_token)
+        if deactivated(probe):
+            _save_auth_recovery(account_id, settings, key, "deactivated")
+            return None
+        if probe.status_code == 401:
+            _save_auth_recovery(account_id, settings, key, "rejected")
+            return None
+
+        profile = probe.body_json
+        if probe.status_code != 200 or not profile or profile.get("error") or profile.get("detail"):
+            raise PoolError("Web 凭证未通过 /backend-api/me 校验，保留待重试")
+        token_user, token_email = _jwt_identity(_decode_jwt_payload(access_token))
+        profile_user = _stable_user(profile.get("id"))
+        profile_email = _normalized_email(profile.get("email"))
+        user_id = token_user or profile_user
+        local_email = _normalized_email(row.email)
+        old_user, _ = _jwt_identity(_decode_jwt_payload(web_access_token(extra, row.token)))
+        if (not user_id or not (profile_email or token_email) or
+                (token_user and profile_user and token_user != profile_user) or
+                any(email and email != local_email for email in (profile_email, token_email)) or
+                any(identity and identity != user_id for identity in (old_user, _stable_user(row.user_id)))):
+            raise PoolError("Web 凭证未能确认绑定本地账号，未上传")
+        with Session(engine) as session:
+            duplicates = session.exec(select(AccountModel).where(AccountModel.platform == "chatgpt", AccountModel.id != account_id)).all()
+        for duplicate in duplicates:
+            dup_extra = duplicate.get_extra()
+            if not _recovery_scope(duplicate, dup_extra, settings):
+                continue
+            if (local_email == _normalized_email(duplicate.email)
+                    or user_id == _jwt_identity(_decode_jwt_payload(web_access_token(dup_extra, duplicate.token)))[0]):
+                raise PoolError("本地 Web 账号身份不唯一，未同步")
+
+        # An unchanged AT already accepted by Chat2API needs only a local
+        # check. Changed/unsent tokens stay verified locally even if import fails.
+        state = _web_sync(extra)
+        already_sent = (state.get("imported") and not state.get("uncertain") and
+                        (state.get("credential_fingerprint") == credential_fingerprint(access_token) or
+                         (probe_existing and access_token == current_at and not state.get("needs_resync") and
+                          not state.get("credential_fingerprint"))))
+        _save_auth_recovery(account_id, settings, key, "" if already_sent else "verified", access_token=access_token)
+        if already_sent or not sync:
+            return {"ready": False, "local_verified": True}
+        return upload_account(account_id, settings, client, recovered=True)
 
 
 def _pending_accounts(settings: WebPoolSettings) -> list[AccountModel]:
@@ -473,7 +674,8 @@ def _pending_accounts(settings: WebPoolSettings) -> list[AccountModel]:
     for row in rows:
         extra = row.get_extra()
         token = web_access_token(extra, row.token)
-        if not token or not is_web_pool_account(extra) or extra.get("chatgpt_web_pool_target") != settings.target_id:
+        if (not token or not is_web_pool_account(extra) or extra.get("chatgpt_web_pool_target") != settings.target_id
+                or _locally_deactivated(extra)):
             continue
         syncs = extra.get("sync_statuses") or {}
         state = syncs.get("chatgpt2api") or {}
@@ -504,6 +706,10 @@ def _record_upload(account_id: int, settings: WebPoolSettings, result: dict, *, 
                      "needs_resync": changed_during_upload, "uncertain": False}
             if changed_during_upload:
                 state["ready"] = False
+            # A definitive receipt records the exact submitted credential even
+            # if the remote account is not presently usable. No repeated import.
+            if not changed_during_upload:
+                state.pop("auth_recovery", None)
         else:
             # Keep prior confirmed remote identity for reconciliation; failed
             # resync must not lose the fact that the old credential was imported.
@@ -519,15 +725,23 @@ def _record_upload(account_id: int, settings: WebPoolSettings, result: dict, *, 
         session.commit()
 
 
-def upload_account(account_id: int, settings: WebPoolSettings, client: WebPoolClient) -> dict:
+def upload_account(account_id: int, settings: WebPoolSettings, client: WebPoolClient, *, recovered: bool = False) -> dict:
     with get_account_lock(account_id):
         with Session(engine) as session:
             row = session.get(AccountModel, account_id)
         if row is None or not is_web_pool_account(row) or row.get_extra().get("chatgpt_web_pool_target") != settings.target_id:
             raise PoolError("账号用途或目标不匹配，拒绝上传")
-        sent_fingerprint = credential_fingerprint(web_access_token(row.get_extra(), row.token))
+        extra = row.get_extra()
+        if not _recovery_scope(row, extra, settings) or row.status not in _RECOVERABLE_LOCAL_STATUSES or _locally_deactivated(extra):
+            raise PoolError("本地账号已删除/停用或目标不匹配，拒绝上传")
+        previous = _web_sync(extra)
+        if recovered:
+            if _recovery_material(row, extra, settings)[2] != "verified":
+                raise PoolError("本地已校验凭证发生变更，拒绝上传")
+        elif _local_recovery_needed(row, extra, settings):
+            raise PoolError("本地凭证需要先恢复，拒绝直接上传")
+        sent_fingerprint = credential_fingerprint(web_access_token(extra, row.token))
         try:
-            previous = row.get_extra().get("sync_statuses", {}).get("chatgpt2api", {})
             result = client.find_imported(row) if previous.get("uncertain") else None
             if result is None:
                 result = client.upload(row)
@@ -608,25 +822,94 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
                 raise StopTaskRequested("配置已关闭或改变，停止后续尝试")
             pause.wait(min(0.25, max(0, deadline - time.monotonic())))
 
-    measure()  # Failure is unknown, never zero. No registration on an invalid read.
-    result.refill_started = refill_active or should_start_refill(settings, result.snapshot)
+    read_error = None
+    try:
+        measure()
+    except PoolError as exc:
+        # A failed remote read blocks import and registration, not local AT
+        # recovery. In particular, auto protocol cannot be guessed on error.
+        read_error = exc
+    result.refill_started = refill_active
+    probe_existing = False
+    if result.snapshot is not None:
+        try:
+            result.refill_started |= should_start_refill(settings, result.snapshot)
+            probe_existing = result.refill_started and not target_reached(settings, result.snapshot)
+        except QuotaUnavailable:
+            pass
+
+    recovery_attempted: set[int] = set()
+    probes = 0
+    imported = False
+    while may_attempt():
+        candidate = _next_recovery(settings, recovery_attempted, probe_existing=probe_existing and probes < _LOCAL_PROBE_LIMIT)
+        if candidate is None or not should_continue():
+            break
+        if recovery_attempted:
+            delay()
+        account_id, probe_current = candidate
+        probes += probe_current
+        recovery_attempted.add(account_id)
+        result.attempts += 1
+        attempt_id = control.start_attempt()
+        upload_attempt_id = attempt_id
+        try:
+            progress(result)
+            log(f"[Web 恢复] {'测活' if probe_current else '恢复'}本地账号 #{account_id}")
+            uploaded = _recover_account(account_id, settings, client, probe_existing=probe_current, sync=read_error is None)
+            if uploaded and uploaded["ready"]:
+                imported = True
+                result.success += 1
+                log(f"[Web 恢复] 账号 #{account_id} 已同步并确认可用，不消耗注册预算")
+            elif uploaded and uploaded.get("local_verified"):
+                log(f"[Web 恢复] 账号 #{account_id} 凭证已在本地验证")
+            elif uploaded:
+                imported = True
+                result.add_error(f"本地账号 #{account_id} 已验证，远端导入未确认可用")
+            else:
+                log(f"[Web 恢复] 账号 #{account_id} 未恢复，不消耗注册预算")
+        except SkipCurrentAttemptRequested:
+            result.skipped += 1
+            log("[SKIP] 已跳过本次 Web 凭证恢复")
+        except PoolError as exc:
+            result.add_error(str(exc))
+            result.reason = "Web 凭证恢复或远端状态未确认，停止本轮以免重复注册"
+            result.retryable_failure = True
+            return result
+        finally:
+            upload_attempt_id = None
+            control.finish_attempt(attempt_id)
+            progress(result)
+
+    if read_error is not None:
+        raise read_error
+    if imported:
+        measure()  # Recalculate aggregate quota after import, before registration.
+    # Keep an already-latched refill going to its goal; evaluate even if
+    # latched so unknown quota still blocks registrations.
+    result.refill_started |= should_start_refill(settings, result.snapshot)
+
+    def pending_accounts():
+        return [row for row in _pending_accounts(settings)
+                if not _local_recovery_needed(row, row.get_extra(), settings)]
+
     def resync_pending(row):
         state = (row.get_extra().get("sync_statuses") or {}).get("chatgpt2api") or {}
         return bool(state.get("imported") and (state.get("needs_resync") or (
             state.get("credential_fingerprint") and state["credential_fingerprint"] != credential_fingerprint(web_access_token(row.get_extra(), row.token)))))
 
-    if not result.refill_started and not any(resync_pending(row) for row in _pending_accounts(settings)):
+    if not result.refill_started and not any(resync_pending(row) for row in pending_accounts()):
         result.reason = "远端额度未低于补号阈值，无需注册"
         progress(result)
         return result
     while may_attempt():
         control.checkpoint(consume_skip=False)
-        if result.attempts:
+        if result.attempts > len(recovery_attempted):
             measure()  # Recheck after delay; other writers may have filled the pool.
         if not should_continue():
             result.reason = "自动巡检已关闭或配置已变更，不再注册/上传"
             break
-        pending_rows = _pending_accounts(settings)
+        pending_rows = pending_accounts()
         # Forget confirmed rows between iterations; an unlimited run should not
         # accumulate every account ID ever uploaded in a process-local set.
         attempted.intersection_update(row.id for row in pending_rows)
@@ -707,12 +990,13 @@ def replenish(settings: WebPoolSettings, *, control, log: Callable, register: Ca
                 control.finish_attempt(attempt_id)
             progress(result)
         if target_reached(settings, result.snapshot) and not any(
-            row.id not in attempted and resync_pending(row) for row in _pending_accounts(settings)
+            row.id not in attempted and resync_pending(row) for row in pending_accounts()
         ):
             result.reason = "远端号池已达到目标"
             break
         if may_attempt() and not failure_limit_reached():
             delay()
-    result.reason = result.reason or "达到每轮尝试上限，剩余缺口留待下轮"
+    if not result.reason:
+        result.reason = "远端号池已达到目标" if target_reached(settings, result.snapshot) else "达到每轮尝试上限，剩余缺口留待下轮"
     progress(result)
     return result

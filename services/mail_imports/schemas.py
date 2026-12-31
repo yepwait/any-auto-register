@@ -7,6 +7,19 @@ from pydantic import BaseModel, Field
 
 MailImportProviderType = Literal["applemail", "microsoft"]
 MailImportAccountType = Literal["microsoft_oauth", "mailapi_url"]
+MailImportSnapshotSource = Literal["", "applemail", "outlook", "hotmail", "mailapi"]
+
+
+class MailImportPoolStats(BaseModel):
+    """全量池记录的互斥分布；已使用优先，其余记录中禁用优先。"""
+
+    total: int = Field(ge=0)
+    used: int = Field(ge=0)
+    available: int = Field(ge=0)
+    in_use: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    disabled: int = Field(default=0, ge=0)
+    other: int = Field(default=0, ge=0)
 
 DEFAULT_PREVIEW_LIMIT = 100
 MAX_PREVIEW_LIMIT = 500
@@ -36,6 +49,7 @@ class MailImportSnapshotItem(BaseModel):
 
 class MailImportSnapshotRequest(BaseModel):
     type: MailImportProviderType
+    source: MailImportSnapshotSource = ""
     pool_dir: str = ""
     pool_file: str = ""
     preview_limit: int = Field(
@@ -95,8 +109,12 @@ class MailImportBatchDeleteRequest(BaseModel):
 
 class MailImportSnapshot(BaseModel):
     type: MailImportProviderType
+    source: MailImportSnapshotSource = ""
     label: str
     count: int
+    stats: MailImportPoolStats | None = None
+    usage_note: str = ""
+    error: str = ""
     items: list[MailImportSnapshotItem] = Field(default_factory=list)
     truncated: bool = False
     filename: str = ""
