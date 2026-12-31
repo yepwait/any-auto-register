@@ -74,6 +74,38 @@ class FixedAddressProviderAdapterTests(unittest.TestCase):
         adapter.prime()
         self.assertEqual(adapter._before_ids, set())
 
+    def test_prime_is_idempotent_until_the_mailbox_is_read(self):
+        mailbox = _StubMailbox(ids={"m-1"})
+        mailbox.get_current_ids = mock.Mock(return_value={"m-1"})
+        adapter = FixedAddressProviderAdapter(
+            mailbox, MailboxAccount(email="old@example.com")
+        )
+
+        adapter.prime()
+        adapter.prime()
+        self.assertEqual(mailbox.get_current_ids.call_count, 1)
+
+        adapter.wait_for_otp("old@example.com")
+        adapter.prime()
+        self.assertEqual(mailbox.get_current_ids.call_count, 2)
+
+    def test_resolver_primes_by_default_and_can_defer(self):
+        provider = mock.Mock()
+        with mock.patch(
+            "services.chatgpt_otp_mailbox._build_icloud_provider",
+            return_value=(provider, ""),
+        ):
+            resolved, _ = resolve_otp_mail_provider("alias@icloud.com")
+            self.assertIs(resolved, provider)
+            provider.prime.assert_called_once()
+
+            provider.prime.reset_mock()
+            resolved, _ = resolve_otp_mail_provider(
+                "alias@icloud.com", prime=False
+            )
+            self.assertIs(resolved, provider)
+            provider.prime.assert_not_called()
+
     def test_wait_for_otp_uses_bound_account(self):
         mailbox = _StubMailbox()
         account = MailboxAccount(email="old@example.com", account_id="tok")
@@ -225,6 +257,13 @@ class ResolveProviderTests(unittest.TestCase):
         self.assertEqual(provider._alias_id, alias_id)
         self.assertEqual(reason, "")
 
+    def test_icloud_alias_match_ignores_case_before_microsoft_fallback(self):
+        alias_id = self._add_alias("Relay@icloud.com")
+        with mock.patch.object(ICloudAliasMailProvider, "prime"):
+            provider, reason = resolve_otp_mail_provider("RELAY@ICLOUD.COM", config={"mail_provider": "microsoft"})
+        self.assertEqual(provider._alias_id, alias_id)
+        self.assertEqual(reason, "")
+
     def test_outlook_pool_row_supplies_credentials(self):
         self._add_outlook("legacy@outlook.com")
         mailbox = _StubMailbox(ids=set())
@@ -305,6 +344,46 @@ class ResolveProviderTests(unittest.TestCase):
         self.assertEqual(factory.call_args.args[0], "cfworker")
         self.assertEqual(provider._account.account_id, "jwt")
         self.assertEqual(reason, "")
+
+    def test_global_microsoft_only_describes_microsoft_addresses_or_metadata(self):
+        config = {"mail_provider": "microsoft"}
+        with mock.patch("core.base_mailbox.create_mailbox") as factory:
+            for address in ("name@gmail.com", "direct@icloud.com", "user@outlook.com.example.org",
+                            "outlook.com", "invalid", "name@hotmail.co.uk.invalid"):
+                provider, reason = resolve_otp_mail_provider(address, config=config)
+                self.assertIsNone(provider)
+                self.assertIn("没有匹配", reason)
+                self.assertNotIn("微软", reason)
+            for address, extra in (("name@HOTMAIL.COM", {}), ("name@live.com", {}),
+                                   ("name@outlook.jp", {}), ("name@OUTLOOK.DE", {}),
+                                   ("name@hotmail.co.uk", {}), ("name@live.co.uk", {}),
+                                   ("name@windowslive.com", {}), ("name@passport.com", {}),
+                                   ("name@custom.org", {"mail_provider": "outlook"}),
+                                   ("name@custom.org", {"account_type": "mailapi_url"}),
+                                   ("name@custom.org", {"outlook_account_type": "MAILAPI_URL"}),
+                                   ("name@custom.org", {"outlook_account_type": "microsoft_oauth"})):
+                provider, reason = resolve_otp_mail_provider(address, config=config, account_extra=extra)
+                self.assertIsNone(provider)
+                self.assertIn("微软邮箱缺少", reason)
+            factory.assert_not_called()
+
+    def test_icloud_primary_address_is_not_an_alias(self):
+        from sqlmodel import Session
+        from core.db import ICloudAccountModel
+
+        with Session(self.engine) as session:
+            primary = ICloudAccountModel(email="primary-only@icloud.com")
+            session.add(primary)
+            session.commit()
+            try:
+                with mock.patch.object(ICloudAliasMailProvider, "prime") as prime:
+                    provider, reason = resolve_otp_mail_provider(primary.email, config={"mail_provider": "outlook"})
+                self.assertIsNone(provider)
+                self.assertIn("没有匹配", reason)
+                prime.assert_not_called()
+            finally:
+                session.delete(primary)
+                session.commit()
 
     def test_domain_mismatch_reports_reason_instead_of_guessing(self):
         with mock.patch("core.base_mailbox.create_mailbox") as factory:

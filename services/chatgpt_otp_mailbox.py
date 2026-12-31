@@ -25,6 +25,14 @@ logger = logging.getLogger(__name__)
 # 按地址收信时的轮询间隔，和邮箱池实现里的节奏保持一致
 POLL_INTERVAL_SECONDS = 5.0
 ICLOUD_FETCH_LIMIT = 20
+MICROSOFT_MAIL_DOMAINS = {
+    "outlook.com", "outlook.cn", "outlook.jp", "outlook.de", "outlook.fr", "outlook.es",
+    "outlook.it", "outlook.co.uk", "outlook.com.au", "outlook.com.br", "outlook.in", "outlook.kr",
+    "hotmail.com", "hotmail.co.uk", "hotmail.co.jp", "hotmail.de", "hotmail.fr", "hotmail.es",
+    "hotmail.it", "hotmail.ca", "hotmail.com.au", "hotmail.com.br", "hotmail.co.nz", "hotmail.nl",
+    "live.com", "live.cn", "live.co.uk", "live.jp", "live.de", "live.fr", "live.it", "live.ca",
+    "live.com.au", "live.nl", "live.com.mx", "msn.com", "windowslive.com", "passport.com",
+}
 
 
 class ICloudAliasMailProvider(MailProvider):
@@ -49,6 +57,7 @@ class ICloudAliasMailProvider(MailProvider):
         self._poll_interval = max(float(poll_interval), 0.5)
         self._log = log_fn or logger.info
         self._seen: set[str] = set()
+        self._primed = False
         self._task_control = None
         self._attempt_id = None
 
@@ -64,9 +73,12 @@ class ICloudAliasMailProvider(MailProvider):
             self._log = log_fn
 
     def prime(self) -> None:
+        if self._primed:
+            return
         """记下现有邮件，免得把上一轮的旧码当成本轮的。"""
         try:
             self._seen = {self._message_id(item) for item in self._fetch()}
+            self._primed = True
         except Exception as exc:
             logger.debug("iCloud 隐私邮箱 %s 基线读取失败: %s", self._address, exc)
 
@@ -77,6 +89,7 @@ class ICloudAliasMailProvider(MailProvider):
         issued_after: Optional[float] = None,
     ) -> str:
         deadline = time.monotonic() + max(int(timeout or 0), 1)
+        self._primed = False
         # Apple 转发有延迟，时间窗放宽 30 秒，否则常把唯一那封码信判成旧信
         cutoff = (issued_after - 30) if issued_after else None
 
@@ -102,6 +115,32 @@ class ICloudAliasMailProvider(MailProvider):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"iCloud 隐私邮箱 {self._address} 未收到验证码")
             self._sleep(min(self._poll_interval, deadline - time.monotonic()))
+
+    def peek_otp(
+        self,
+        email_addr: str,
+        issued_after: Optional[float] = None,
+        wait: float = 0.0,
+    ) -> Optional[str]:
+        deadline = time.monotonic() + max(float(wait or 0), 0.0)
+        self._primed = False
+        cutoff = (issued_after - 30) if issued_after else None
+        while True:
+            self._checkpoint()
+            try:
+                messages = self._fetch()
+            except Exception:
+                messages = []
+            for item in messages:
+                received_at = self._received_at(item)
+                if cutoff and received_at and received_at < cutoff:
+                    continue
+                code = extract_otp(self._searchable_text(item))
+                if code:
+                    return code
+            if time.monotonic() >= deadline:
+                return None
+            self._sleep(min(self._poll_interval, max(0.0, deadline - time.monotonic())))
 
     def _checkpoint(self) -> None:
         if self._task_control is not None:
@@ -156,6 +195,7 @@ def resolve_otp_mail_provider(
     log_fn: Optional[Callable[[str], None]] = None,
     task_control=None,
     attempt_id=None,
+    prime: bool = True,
 ) -> tuple[Optional[MailProvider], str]:
     """给已注册账号的邮箱地址找一个能收验证码的 provider。
 
@@ -186,7 +226,8 @@ def resolve_otp_mail_provider(
             _bind_task_control(
                 provider, task_control=task_control, attempt_id=attempt_id, log_fn=log_fn
             )
-            _prime(provider)
+            if prime:
+                _prime(provider)
             return provider, ""
         if reason:
             reasons.append(reason)
@@ -210,13 +251,14 @@ def _prime(provider: MailProvider) -> None:
 
 
 def _build_icloud_provider(address: str, *, log_fn=None, **_kwargs):
+    from sqlalchemy import func
     from sqlmodel import Session, select
 
     from core.db import ICloudAliasModel, engine
 
     with Session(engine) as session:
         alias = session.exec(
-            select(ICloudAliasModel).where(ICloudAliasModel.address == address)
+            select(ICloudAliasModel).where(func.lower(ICloudAliasModel.address) == address.lower())
         ).first()
         alias_id = alias.id if alias else None
 
@@ -252,17 +294,6 @@ def _build_outlook_provider(address: str, *, config: dict, account_extra: dict |
             email=account_extra.get("mailbox_email") or address,
             **snapshot,
         )
-        credentials = {
-            "provider": "microsoft",
-            "password": row.password or "",
-            "client_id": row.client_id or "",
-            "refresh_token": row.refresh_token or "",
-            "account_type": row.account_type or "microsoft_oauth",
-            "mailapi_url": row.mailapi_url or "",
-        }
-        account_id = str(row.id or "")
-        # IMAP/OAuth 认的是号池里那条记录的地址，别名登不上去
-        login_email = (row.email or "").strip() or address
 
     # 备注：统一从池记录或快照对象读取凭据，避免分支缩进导致 provider 构建失败。
     credentials = {
@@ -336,6 +367,15 @@ def _build_configured_provider(
         return None, "没有配置邮箱服务"
     # 备注：微软邮箱必须经过专用构建器校验凭据，禁止通用分支生成空凭据 provider。
     if provider_key.lower() in {"microsoft", "outlook"}:
+        domain = address.rsplit("@", 1)[1].strip().lower() if "@" in address else ""
+        microsoft_pool = (
+            str(account_extra.get("mail_provider") or "").strip().lower() in {"microsoft", "outlook"}
+            or str(account_extra.get("provider") or "").strip().lower() in {"microsoft", "outlook"}
+            or any(str(account_extra.get(key) or "").strip().lower() in {"microsoft_oauth", "mailapi_url"}
+                   for key in ("outlook_account_type", "account_type"))
+        )
+        if domain not in MICROSOFT_MAIL_DOMAINS and not microsoft_pool:
+            return None, "没有匹配该地址的收件通道，请检查邮箱来源和收件配置"
         return None, "微软邮箱缺少可用的密码或 OAuth 凭据"
 
     domains = _configured_domains(provider_key, account_extra, config)

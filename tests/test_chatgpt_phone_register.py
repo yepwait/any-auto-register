@@ -307,6 +307,7 @@ class _FakeController:
         self.reuse_stopped = []
         self.cleanups = 0
         self.successes = 0
+        self.country_rejections = 0
 
     def get_phone(self):
         phone = f"+5697190{len(self.rented):04d}"
@@ -318,6 +319,9 @@ class _FakeController:
 
     def mark_send_failed(self, reason=""):
         self.refunds.append(reason)
+
+    def mark_country_rejected(self):
+        self.country_rejections += 1
 
     def mark_send_succeeded(self):
         pass
@@ -575,6 +579,7 @@ class PhoneRegisterLoopTests(unittest.TestCase):
         # 未知错误连续 3 次就停了，认成"号被占用"才会把 4 个号都试完
         self.assertEqual(len(ctrl.rented), 4)
         self.assertEqual(len(ctrl.refunds), 4)
+        self.assertEqual(ctrl.country_rejections, 4)
 
     def test_server_forwarding_past_verification_does_not_send_another_code(self):
         ctrl = _FakeController()

@@ -1,6 +1,7 @@
 import { theme } from 'antd'
 
 export type ThemeMode = 'dark' | 'light'
+export type SkinMode = 'original' | 'designed'
 
 /**
  * 界面用色统一在这里定义：antd token 与 CSS 变量共用同一份，
@@ -96,6 +97,66 @@ const lightPalette: Palette = {
   spotlightBg: '#3a4353',
 }
 
+const designedLightPalette: Palette = {
+  bgLayout: '#f6f7fb',
+  bgContainer: '#ffffff',
+  bgElevated: '#ffffff',
+  bgSubtle: 'rgba(15, 23, 42, 0.035)',
+  border: 'rgba(15, 23, 42, 0.08)',
+  borderStrong: 'rgba(15, 23, 42, 0.14)',
+  text: '#111827',
+  textSecondary: '#4b5563',
+  textMuted: '#9ca3af',
+  accent: '#111827',
+  accentHover: '#000000',
+  accentSoft: 'rgba(37, 99, 235, 0.10)',
+  success: '#15803d',
+  successSoft: 'rgba(34, 197, 94, 0.12)',
+  warning: '#b45309',
+  warningSoft: 'rgba(245, 158, 11, 0.13)',
+  danger: '#b91c1c',
+  dangerSoft: 'rgba(239, 68, 68, 0.12)',
+  logBg: '#111827',
+  logBorder: 'rgba(255, 255, 255, 0.08)',
+  logText: '#e5e7eb',
+  logMuted: '#94a3b8',
+  logSuccess: '#86efac',
+  logWarning: '#fbbf24',
+  logDanger: '#fca5a5',
+  selectionBg: 'rgba(37, 99, 235, 0.18)',
+  spotlightBg: '#f1f5f9',
+}
+
+const designedDarkPalette: Palette = {
+  bgLayout: '#0f172a',
+  bgContainer: '#111827',
+  bgElevated: '#1f2937',
+  bgSubtle: 'rgba(255, 255, 255, 0.05)',
+  border: 'rgba(255, 255, 255, 0.09)',
+  borderStrong: 'rgba(255, 255, 255, 0.15)',
+  text: '#f8fafc',
+  textSecondary: '#cbd5e1',
+  textMuted: '#94a3b8',
+  accent: '#f8fafc',
+  accentHover: '#ffffff',
+  accentSoft: 'rgba(96, 165, 250, 0.16)',
+  success: '#4ade80',
+  successSoft: 'rgba(74, 222, 128, 0.14)',
+  warning: '#fbbf24',
+  warningSoft: 'rgba(251, 191, 36, 0.14)',
+  danger: '#f87171',
+  dangerSoft: 'rgba(248, 113, 113, 0.14)',
+  logBg: '#020617',
+  logBorder: 'rgba(255, 255, 255, 0.08)',
+  logText: '#e5e7eb',
+  logMuted: '#94a3b8',
+  logSuccess: '#86efac',
+  logWarning: '#fbbf24',
+  logDanger: '#fca5a5',
+  selectionBg: 'rgba(96, 165, 250, 0.26)',
+  spotlightBg: '#334155',
+}
+
 function buildTheme(palette: Palette, algorithm: typeof theme.darkAlgorithm) {
   return {
     token: {
@@ -141,6 +202,8 @@ function buildTheme(palette: Palette, algorithm: typeof theme.darkAlgorithm) {
         headerColor: palette.textSecondary,
         headerSplitColor: 'transparent',
         rowHoverBg: palette.bgSubtle,
+        rowSelectedBg: palette.accentSoft,
+        rowSelectedHoverBg: palette.selectionBg,
         borderColor: palette.border,
       },
       Modal: {
@@ -168,6 +231,8 @@ function buildTheme(palette: Palette, algorithm: typeof theme.darkAlgorithm) {
 
 const darkTheme = buildTheme(darkPalette, theme.darkAlgorithm)
 const lightTheme = buildTheme(lightPalette, theme.defaultAlgorithm)
+const designedLightTheme = buildTheme(designedLightPalette, theme.defaultAlgorithm)
+const designedDarkTheme = buildTheme(designedDarkPalette, theme.darkAlgorithm)
 
 const CSS_VAR_NAMES: Record<keyof Palette, string> = {
   bgLayout: '--bg-layout',
@@ -200,15 +265,24 @@ const CSS_VAR_NAMES: Record<keyof Palette, string> = {
 }
 
 /** 把当前主题写成 CSS 变量，登录页等没有 ConfigProvider 的地方也能取到同一套色。 */
-export function applyThemeVars(mode: ThemeMode) {
-  const palette = mode === 'light' ? lightPalette : darkPalette
+export function applyThemeVars(mode: ThemeMode, skin: SkinMode = 'original') {
+  const palette = skin === 'designed'
+    ? designedLightPalette
+    : mode === 'light' ? lightPalette : darkPalette
   const root = document.documentElement
   for (const [key, name] of Object.entries(CSS_VAR_NAMES)) {
     root.style.setProperty(name, palette[key as keyof Palette])
   }
   root.style.setProperty('--sider-trigger-border', palette.border)
-  root.classList.toggle('light', mode === 'light')
-  root.style.colorScheme = mode
+  root.classList.toggle('light', skin === 'designed' || mode === 'light')
+  root.classList.toggle('skin-designed', skin === 'designed')
+  root.dataset.skin = skin
+  root.style.colorScheme = skin === 'designed' ? 'light' : mode
 }
 
-export { darkTheme, lightTheme, darkPalette, lightPalette }
+export function getTheme(mode: ThemeMode, skin: SkinMode = 'original') {
+  if (skin === 'designed') return designedLightTheme
+  return mode === 'light' ? lightTheme : darkTheme
+}
+
+export { darkTheme, lightTheme, designedLightTheme, designedDarkTheme, darkPalette, lightPalette, designedLightPalette, designedDarkPalette }

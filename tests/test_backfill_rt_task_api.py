@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, delete, select
 
 from core.db import AccountModel, engine
+from core.task_runtime import RegisterTaskStore
 from services.chatgpt_rt_backfill import select_backfill_targets
 
 
@@ -79,11 +80,16 @@ class BackfillTaskEndpointTests(unittest.TestCase):
     def setUp(self):
         from api.tasks import router
 
+        self.enterContext(mock.patch("api.tasks._task_store", RegisterTaskStore()))
         with Session(engine) as session:
             session.exec(delete(AccountModel))
             session.add_all(
                 [
-                    _account("no-rt-1@example.com"),
+                    _account("no-rt-1@example.com", extra={
+                        "chatgpt_local": {"auth": {"state": "unauthorized"}},
+                        "chatgpt_team": {"workspace_id": "one", "status": "active"},
+                        "plus_check": {"status": "team_active"},
+                    }),
                     _account("has-rt@example.com", extra={"refresh_token": "rt"}),
                 ]
             )
@@ -145,9 +151,11 @@ class BackfillTaskEndpointTests(unittest.TestCase):
             attempts=[BackfillAttempt(STRATEGY_SESSION, True, "拿到 refresh_token")],
         )
 
+        probe = {"auth": {"state": "access_token_valid", "http_status": 200},
+                 "subscription": {"workspace_status": "not_found", "workspace_error_code": "team_workspace_not_found"}}
         with mock.patch(
             "services.chatgpt_rt_backfill.backfill_account_data", return_value=result
-        ) as engine_call:
+        ) as engine_call, mock.patch("platforms.chatgpt.status_probe.probe_local_chatgpt_status", return_value=probe) as measure:
             response = self.client.post(
                 "/tasks/backfill-rt", json={"all_filtered": True, "delay_seconds": 0}
             )
@@ -155,6 +163,10 @@ class BackfillTaskEndpointTests(unittest.TestCase):
             snapshot = self.client.get(f"/tasks/{task_id}").json()
 
         engine_call.assert_called_once()
+        measure.assert_called_once()
+        source = measure.call_args.args[0]
+        self.assertEqual((source.access_token, source.refresh_token), ("at-new", "rt-new"))
+        self.assertNotIn("chatgpt_local", source.extra)
         self.assertEqual(engine_call.call_args.kwargs["email"], "no-rt-1@example.com")
         self.assertEqual(snapshot["status"], "done")
         self.assertEqual(snapshot["success"], 1)
@@ -167,6 +179,48 @@ class BackfillTaskEndpointTests(unittest.TestCase):
         self.assertEqual(extra["refresh_token"], "rt-new")
         self.assertEqual(account.token, "at-new")
         self.assertTrue(extra["chatgpt_rt_backfill"]["ok"])
+        self.assertEqual(extra["chatgpt_local"], probe)
+        self.assertEqual(extra["chatgpt_team"]["status"], "inactive")
+        self.assertEqual(extra["plus_check"]["status"], "team_inactive")
+
+    def test_probe_failure_preserves_committed_success_without_old_cache(self):
+        from platforms.chatgpt.rt_backfill import BackfillResult
+
+        result = BackfillResult(success=True, access_token="at-new", refresh_token="rt-new")
+        with mock.patch("services.chatgpt_rt_backfill.backfill_account_data", return_value=result), mock.patch(
+            "platforms.chatgpt.status_probe.probe_local_chatgpt_status", side_effect=TimeoutError("private-exception")
+        ) as measure:
+            response = self.client.post("/tasks/backfill-rt", json={"all_filtered": True, "delay_seconds": 0})
+            snapshot = self.client.get(f"/tasks/{response.json()['task_id']}").json()
+        measure.assert_called_once()
+        self.assertEqual(snapshot["success"], 1)
+        self.assertEqual(snapshot["status"], "done")
+        self.assertNotIn("private-exception", str(snapshot))
+        with Session(engine) as session:
+            row = session.exec(select(AccountModel).where(AccountModel.email == "no-rt-1@example.com")).one()
+            self.assertEqual(row.token, "at-new")
+            self.assertEqual(row.get_extra()["refresh_token"], "rt-new")
+            self.assertNotIn("chatgpt_local", row.get_extra())
+            self.assertEqual(row.get_extra()["chatgpt_team"]["status"], "active")
+
+    def test_skip_requested_after_backfill_only_skips_the_probe(self):
+        from platforms.chatgpt.rt_backfill import BackfillResult
+
+        def finish_and_skip(**kwargs):
+            kwargs["task_control"].request_skip_current()
+            return BackfillResult(success=True, access_token="at-new", refresh_token="rt-new")
+
+        with mock.patch("services.chatgpt_rt_backfill.backfill_account_data", side_effect=finish_and_skip), mock.patch(
+            "platforms.chatgpt.status_probe.probe_local_chatgpt_status"
+        ) as measure:
+            response = self.client.post("/tasks/backfill-rt", json={"all_filtered": True, "delay_seconds": 0})
+            task = self.client.get(f"/tasks/{response.json()['task_id']}").json()
+        self.assertEqual(task["success"], 1)
+        measure.assert_not_called()
+        with Session(engine) as session:
+            row = session.exec(select(AccountModel).where(AccountModel.email == "no-rt-1@example.com")).one()
+            self.assertEqual(row.get_extra()["refresh_token"], "rt-new")
+            self.assertNotIn("chatgpt_local", row.get_extra())
 
     def test_runner_hands_its_stop_switch_to_the_engine(self):
         """等验证码那几分钟归邮箱管，拿不到 control 就停不下来。"""
@@ -194,13 +248,16 @@ class BackfillTaskEndpointTests(unittest.TestCase):
             attempts=[BackfillAttempt(STRATEGY_LOGIN, False, "密码错误")],
         )
 
-        with mock.patch("services.chatgpt_rt_backfill.backfill_account_data", return_value=result):
+        with mock.patch("services.chatgpt_rt_backfill.backfill_account_data", return_value=result), mock.patch(
+            "platforms.chatgpt.status_probe.probe_local_chatgpt_status"
+        ) as measure:
             response = self.client.post(
                 "/tasks/backfill-rt", json={"all_filtered": True, "delay_seconds": 0}
             )
             snapshot = self.client.get(f"/tasks/{response.json()['task_id']}").json()
 
         self.assertEqual(snapshot["status"], "done")
+        measure.assert_not_called()
         self.assertEqual(snapshot["success"], 0)
         self.assertEqual(len(snapshot["errors"]), 1)
 

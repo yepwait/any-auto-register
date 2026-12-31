@@ -8,13 +8,19 @@ has_mailapi_url=False、收信后端 graph。选错类型等于换了套取码�
 
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.base_mailbox import OutlookMailbox, create_mailbox
+from core.db import AccountModel, OutlookAccountModel
+from core.task_runtime import FatalPoolRegisterError, NonRetryableRegisterError
+from platforms.chatgpt.protocol.auth_flow import AuthFlow
+from platforms.chatgpt.protocol.mailbox_adapter import MailboxProviderAdapter
 from services.mail_imports import resolve_pool_account_type
 
 
@@ -32,8 +38,6 @@ def engine(tmp_path, monkeypatch):
 
 
 def seed(engine, rows):
-    from core.db import OutlookAccountModel
-
     with Session(engine) as session:
         for row in rows:
             session.add(OutlookAccountModel(**row))
@@ -118,15 +122,11 @@ def test_mailapi_view_says_so_instead_of_handing_out_an_oauth_account(engine):
     assert "MailAPI URL" in message
     assert "不会拿来顶替" in message
 
-    from core.db import OutlookAccountModel
-
     with Session(engine) as session:
         assert session.get(OutlookAccountModel, 1) is not None
 
 
 def test_mailapi_view_distinguishes_already_registered_from_wrong_type(engine):
-    from core.db import AccountModel
-
     seed(engine, [MAILAPI_ROW])
     with Session(engine) as session:
         session.add(
@@ -155,3 +155,124 @@ def test_applied_filter_shows_up_in_the_task_log(engine):
     mailbox._pop_account()
 
     assert any("只取 account_type=mailapi_url" in line for line in logs)
+
+
+@pytest.mark.parametrize("rows", [[], [dict(OAUTH_ROW, enabled=False)], [
+    dict(OAUTH_ROW, email=f"{status}@example.org", status=status) for status in ("used", "failed", "in_use")
+]])
+def test_exhausted_pool_fails_before_network_and_allocation(engine, rows):
+    seed(engine, rows)
+    mailbox = OutlookMailbox(mail_import_source="outlook")
+    flow = Mock(spec=AuthFlow)
+    with patch.object(mailbox, "get_email") as claim, pytest.raises(NonRetryableRegisterError) as raised:
+        AuthFlow.run_register(flow, MailboxProviderAdapter(mailbox))
+    assert not raised.value.retryable
+    assert "没有可用邮箱" in str(raised.value)
+    assert "其他类型" not in str(raised.value)
+    flow.check_proxy.assert_not_called()
+    flow.warmup.assert_not_called()
+    claim.assert_not_called()
+
+
+def test_preflight_and_claim_share_eligibility_and_recheck_after_race(engine):
+    seed(engine, [OAUTH_ROW, MAILAPI_ROW, dict(MAILAPI_ROW, email="used@outlook.com", status="used")])
+    with Session(engine) as session:
+        session.add(AccountModel(platform="chatgpt", email=OAUTH_ROW["email"].upper(), password="pw"))
+        session.commit()
+    mailbox = OutlookMailbox(mail_import_source="outlook")
+    for check in (mailbox.preflight, mailbox.get_email):
+        with pytest.raises(NonRetryableRegisterError, match="导入类型不匹配.*1 个其他类型"):
+            check()
+    other = OutlookMailbox(mail_import_source="mailapi")
+    statements = []
+    event.listen(engine, "before_cursor_execute", lambda conn, cursor, sql, *args: statements.append(sql))
+    with patch.object(OutlookMailbox, "_pop_lock", None):
+        other.preflight()
+        other.preflight()
+    assert statements and all(sql.startswith("SELECT") and "refresh_token" not in sql for sql in statements)
+    with Session(engine) as session:
+        row = session.get(OutlookAccountModel, 2)
+        assert row.status == "available" and row.last_used is None
+    assert other.get_email().email == MAILAPI_ROW["email"]
+    with pytest.raises(NonRetryableRegisterError, match="都已经注册过了"):
+        other.get_email()
+
+
+@pytest.mark.parametrize("warmup_ok", [True, False])
+def test_mailbox_claim_is_after_successful_warmup(warmup_ok):
+    calls = []
+    mailbox = Mock()
+    mailbox.preflight.side_effect = lambda: calls.append("preflight")
+    def claim():
+        calls.append("claim")
+        raise NonRetryableRegisterError("已耗尽")
+    mailbox.get_email.side_effect = claim
+    flow = Mock(spec=AuthFlow)
+    flow.check_proxy.side_effect = lambda: calls.append("proxy") or True
+    flow.warmup.side_effect = lambda: calls.append("warmup") or warmup_ok
+    with pytest.raises(RuntimeError, match="已耗尽" if warmup_ok else "warmup"):
+        AuthFlow.run_register(flow, MailboxProviderAdapter(mailbox))
+    assert calls == ["preflight", "proxy", "warmup"] + (["claim"] if warmup_ok else [])
+
+
+@pytest.mark.parametrize("provider", ["cfworker", "skymail", "cloudmail", "laoudo", "maliapi", "opentrashmail", "freemail", "luckmail"])
+def test_missing_local_config_is_non_retryable(provider):
+    with pytest.raises(NonRetryableRegisterError):
+        create_mailbox(provider, {}).preflight()
+
+
+def test_applemail_preflight_neither_creates_directory_nor_moves_cursor(tmp_path):
+    from core.applemail_pool import _POOL_CURSORS
+
+    directory = tmp_path / "pool"
+    mailbox = create_mailbox("applemail", {"applemail_pool_dir": str(directory)})
+    with pytest.raises(NonRetryableRegisterError):
+        mailbox.preflight()
+    assert not directory.exists()
+    directory.mkdir()
+    source = directory / "pool.json"
+    source.write_text('[{"email":"a@example.org","client_id":"cid","refresh_token":"sample"}]', encoding="utf-8")
+    mailbox.preflight()
+    assert str(source.resolve()) not in _POOL_CURSORS
+    source.write_text("[]", encoding="utf-8")
+    with pytest.raises(FatalPoolRegisterError, match="小苹果邮箱池"):
+        mailbox.preflight()
+    with pytest.raises(FatalPoolRegisterError, match="小苹果邮箱池"):
+        mailbox.get_email()
+    assert str(source.resolve()) not in _POOL_CURSORS
+
+
+def test_other_mail_sources_revalidate_at_claim_without_network(monkeypatch):
+    freemail = create_mailbox("freemail", {"freemail_api_url": "https://mail.invalid"})
+    freemail.preflight()
+    freemail.api = ""
+    with patch.object(freemail, "_get_session") as connect, pytest.raises(FatalPoolRegisterError):
+        freemail.get_email()
+    connect.assert_not_called()
+    cloudmail = create_mailbox("cloudmail", {"cloudmail_api_base": "https://example.org", "api_key": "test"})
+    cloudmail.preflight()
+    monkeypatch.setattr(cloudmail, "_domain_candidates", lambda: [])
+    with pytest.raises(FatalPoolRegisterError, match="域名"):
+        cloudmail.get_email()
+
+
+@pytest.mark.parametrize("provider", ["tempmail_lol", "gptmail", "moemail", "duckmail"])
+def test_zero_config_sources_do_nothing_in_preflight(provider):
+    mailbox = create_mailbox(provider)
+    before = vars(mailbox).copy()
+    with patch("requests.Session.request") as request, patch.object(mailbox, "get_email") as claim:
+        mailbox.preflight()
+        request.assert_not_called()
+        claim.assert_not_called()
+    assert vars(mailbox) == before
+
+
+def test_legacy_null_registered_email_does_not_hide_all_inventory(engine):
+    seed(engine, [OAUTH_ROW])
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE accounts RENAME TO accounts_original")
+        connection.exec_driver_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT)")
+        connection.exec_driver_sql("INSERT INTO accounts (email) VALUES (NULL)")
+    mailbox = OutlookMailbox(mail_import_source="outlook")
+    mailbox.preflight()
+    assert mailbox.get_email().email == OAUTH_ROW["email"]

@@ -27,6 +27,7 @@ type PoolSettings = {
   max_consecutive_failures: number
   delay_seconds: number
   request_timeout: number
+  bind_2fa: boolean
 }
 
 type PoolConfig = Omit<PoolSettings, 'admin_token'> & { admin_token_configured: boolean }
@@ -65,6 +66,7 @@ type PoolTask = {
   error_count?: number
   created_at?: number | string | null
   meta?: { reason?: string; phase?: string; trigger?: string; registrations?: number; outcome?: string;
+    non_retryable?: boolean; child_task_ids?: string[];
     attempt_limit_unlimited?: boolean; settings?: Partial<PoolSettings> }
 }
 
@@ -108,6 +110,7 @@ function isQuotaBlocked(task: PoolTask) {
 }
 
 function poolTaskStatus(task: PoolTask) {
+  if (task.meta?.outcome === 'non_retryable' || task.meta?.non_retryable) return <Tag color="warning">本轮已中止</Tag>
   return isQuotaBlocked(task) ? <Tag color="warning">{(task.registered ?? 0) > 0 ? '已暂停：额度未知' : '未执行：额度未知'}</Tag> : taskStatus(task.status)
 }
 
@@ -125,6 +128,7 @@ const DEFAULTS: PoolSettings = {
   max_consecutive_failures: 3,
   delay_seconds: 5,
   request_timeout: 60,
+  bind_2fa: true,
 }
 
 const TASK_STATUSES: Record<string, { color: string; label: string }> = {
@@ -141,7 +145,7 @@ const REALTIME_STATUSES: Record<PoolRealtime['status'], { color: string; label: 
   processing: { color: 'processing', label: '处理中' },
   waiting_busy: { color: 'warning', label: '等待其他任务结束' },
   cooldown: { color: 'warning', label: '等待重试' },
-  paused: { color: 'default', label: '已暂停' },
+  paused: { color: 'warning', label: '已暂停' },
   error: { color: 'error', label: '异常' },
 }
 
@@ -187,6 +191,7 @@ function toSettings(config: PoolConfigResponse): PoolSettings {
     max_consecutive_failures: config.max_consecutive_failures,
     delay_seconds: config.delay_seconds,
     request_timeout: config.request_timeout,
+    bind_2fa: config.bind_2fa ?? true,
   }
 }
 
@@ -205,6 +210,7 @@ function toConfig(config: PoolConfigResponse): PoolConfig {
     max_consecutive_failures: settings.max_consecutive_failures,
     delay_seconds: settings.delay_seconds,
     request_timeout: settings.request_timeout,
+    bind_2fa: settings.bind_2fa,
     admin_token_configured: Boolean(config.admin_token_configured),
   }
 }
@@ -218,6 +224,16 @@ function knownQuota(snapshot: PoolSnapshot | null | undefined) {
     && typeof snapshot?.remaining_quota === 'number'
     && Number.isFinite(snapshot.remaining_quota)
     && snapshot.remaining_quota >= 0
+}
+
+function knownQuotaFloor(snapshot: PoolSnapshot | null | undefined) {
+  const value = snapshot?.known_remaining_quota
+  return snapshot?.quota_known === false
+    && typeof value === 'number'
+    && Number.isFinite(value)
+    && value >= 0
+    ? value
+    : null
 }
 
 // 反向代理路径前缀是允许的；只拦截会拼出错误接口的具体端点路径。
@@ -431,9 +447,13 @@ export default function ChatgptWebPool() {
   const realtime = status?.realtime
   const realtimeStatus = realtime ? REALTIME_STATUSES[realtime.status] : undefined
   const quotaIsKnown = knownQuota(snapshot)
+  const quotaFloor = knownQuotaFloor(snapshot)
+  const quotaThreshold = config ? (config.refill_below || config.target_value) : null
+  const quotaDecisionKnown = quotaIsKnown
+    || (quotaFloor !== null && quotaThreshold !== null && quotaFloor >= quotaThreshold)
   const availableIsKnown = typeof snapshot?.available_accounts === 'number'
     && Number.isInteger(snapshot.available_accounts) && snapshot.available_accounts >= 0
-  const targetIsKnown = config?.target_mode === 'available_accounts' ? availableIsKnown : quotaIsKnown
+  const targetIsKnown = config?.target_mode === 'available_accounts' ? availableIsKnown : quotaDecisionKnown
   const availableDescription = snapshot?.protocol === 'yukkcat_v3'
     ? '按远端 available，可能包含额度未知或无限账号'
     : snapshot?.protocol === 'legacy'
@@ -459,16 +479,21 @@ export default function ChatgptWebPool() {
   const activeTask = status?.active
   const quotaBlocked = savedConnection && !!snapshot && !targetIsKnown
   const latestTask = tasks[0]
+  const paused = config.enabled && realtime?.status === 'paused'
+  const cooling = realtime?.status === 'cooldown'
+  const selectedTask = activeTask?.id === logTask?.id ? activeTask : tasks.find(task => task.id === logTask?.id)
   const stateLabel = activeTask
     ? (activeTask.status === 'pending' ? '等待执行' : '正在检查 / 补号')
     : !config.enabled ? '已关闭'
       : quotaBlocked ? '额度未知，待确认'
+      : paused ? '实时补号已暂停'
       : realtime?.status === 'waiting_busy' ? '等待其他任务'
-        : realtime?.status === 'cooldown' ? '冷却等待'
+        : cooling ? '冷却等待'
           : realtime?.status === 'error' ? '需要处理'
             : realtime?.pending ? '等待检查'
               : '监控中'
-  const stateTone = activeTask ? 'accent' : realtime?.status === 'error' ? 'danger' : quotaBlocked ? 'warning' : config.enabled ? 'success' : 'default'
+  const stateTone = activeTask ? 'accent' : realtime?.status === 'error' ? 'danger'
+    : quotaBlocked || paused || cooling ? 'warning' : config.enabled ? 'success' : 'default'
   const savedThreshold = config.refill_below || config.target_value
   const unit = config.target_mode === 'available_accounts' ? '个账号' : '次图片额度'
   const historyTriggers: Record<string, string> = { webhook: '实时通知', schedule: '定时检查', manual: '手动执行' }
@@ -488,6 +513,8 @@ export default function ChatgptWebPool() {
     {config.enabled && realtime && !realtime.secret_configured ? <Alert type="warning" showIcon message="实时通知未连接，当前仍有定时检查兜底"
       description="尚未配置触发密钥；请先完成服务端联动配置。" /> : null}
     {realtime?.status === 'error' ? <Alert type="error" showIcon message="实时补号需要处理" description={realtime.reason || '请查看诊断详情或任务日志。'} /> : null}
+    {paused && (!quotaBlocked || latestTask?.meta?.non_retryable) ? <Alert type="warning" showIcon message="实时通知已暂停处理"
+      description={realtime.reason || latestTask?.meta?.reason || '请查看最近一次任务日志。'} /> : null}
 
     <div className="admin-metrics">
       <MetricCard label={<Space size={6}>图片剩余额度<Tooltip title="远端上次记录的图片额度，不是 Codex 余额；未知与无限不换算成 0。"><InfoCircleOutlined /></Tooltip></Space>}
@@ -496,7 +523,7 @@ export default function ChatgptWebPool() {
       <MetricCard label="可用账号" value={availableIsKnown ? snapshot!.available_accounts.toLocaleString() : '未知'}
         hint={<Tooltip title={availableDescription}><span>总账号 {snapshot?.total_accounts ?? '—'} · 待同步 {status?.pending_uploads ?? '—'}</span></Tooltip>} />
       <MetricCard label="今日注册尝试 / 每日上限" value={<>{status?.daily_registrations_used ?? '—'}<span style={{ fontSize: 15, fontWeight: 400, color: 'var(--text-muted)' }}> / {config.daily_registration_limit === 0 ? '不限' : config.daily_registration_limit}</span></>}
-        hint={<Tooltip title="按 UTC 日计算，北京时间每天早上 8 点进入新一天；失败尝试也计数。"><span>{config.daily_registration_limit === 0 ? '已取消每日次数限制' : `今日剩余 ${status?.daily_registrations_remaining ?? '—'} 次`}</span></Tooltip>} />
+        hint={<Tooltip title="按 UTC 日计算，北京时间每天早上 8 点重置。邮箱预检失败会退回次数，单号注册失败计入用量。"><span>{config.daily_registration_limit === 0 ? '已取消每日次数限制' : `今日剩余 ${status?.daily_registrations_remaining ?? '—'} 次`}</span></Tooltip>} />
       <MetricCard label="运行状态" value={<span style={{ fontSize: 21 }}>{stateLabel}</span>} tone={stateTone}
         hint={activeTask ? `本轮进度 ${activeTask.progress || '准备中'}` : realtime?.last_received_at ? `最近通知 ${formatRealtimeTime(realtime.last_received_at)}` : '暂无实时通知'} />
     </div>
@@ -530,8 +557,11 @@ export default function ChatgptWebPool() {
               低于 {getFieldValue('refill_below') || getFieldValue('target_value') || '—'} 开始，补到 {getFieldValue('target_value') || '—'} 停止（{getFieldValue('target_mode') === 'available_accounts' ? '可用账号数' : '图片额度'}）。
             </div>}
           </Form.Item>
-          <Form.Item name="daily_registration_limit" label="每日注册上限" tooltip="按 UTC 日累计注册尝试次数，成功或失败都会计数；修改上限不清零当天用量。" extra="0 表示不限。" rules={[{ required: true, type: 'integer', min: 0, max: 1000, message: '请输入 0～1000 的整数，0 表示不限' }]}>
+          <Form.Item name="daily_registration_limit" label="每日注册上限" tooltip="按 UTC 日累计注册尝试，邮箱预检失败会退回次数。修改上限保留当天用量。" extra="0 表示不限。" rules={[{ required: true, type: 'integer', min: 0, max: 1000, message: '请输入 0～1000 的整数，0 表示不限' }]}>
             <InputNumber min={0} max={1000} precision={0} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item name="bind_2fa" label="新账号自动绑定 2FA" valuePropName="checked" extra="默认开启。绑定失败不会丢弃已注册账号；成功后的 TOTP 密钥会写入账号记录。">
+            <Switch checkedChildren="绑定" unCheckedChildren="关闭" />
           </Form.Item>
 
           <Collapse className="admin-collapse" ghost activeKey={advancedOpen} onChange={keys => setAdvancedOpen(typeof keys === 'string' ? [keys] : keys)} items={[{
@@ -595,7 +625,7 @@ export default function ChatgptWebPool() {
           <div className="admin-state-row"><span>最近检查</span><span>{formatTime(snapshot?.checked_at)}</span></div>
           <div className="admin-state-row"><span>最近通知</span><span>{realtime ? formatRealtimeTime(realtime.last_received_at) : '未记录'}</span></div>
           {activeTask ? <Button block style={{ marginTop: 16 }} icon={<FileTextOutlined />} onClick={() => setLogTask({ id: activeTask.id, kind: taskKind(activeTask) })}>查看任务 / 停止 / 跳过</Button> : null}
-          {realtime?.pending || realtime?.status === 'cooldown' ? <div className="admin-note" style={{ marginTop: 14 }}>{realtime.reason || '通知已接收，等待额度复核。'}</div> : null}
+          {!paused && realtime && (realtime.pending || cooling) ? <div className="admin-note" style={{ marginTop: 14 }}>{realtime.reason || '通知已接收，等待额度复核。'}</div> : null}
         </Card>
         <Card className="admin-panel" title="连接服务" extra={<Button type="text" size="small" onClick={() => setConnectionOpen(connectionOpen.length ? [] : ['connection'])}>修改</Button>}>
           <div className="admin-connection-host">{connectionLabel}</div>
@@ -619,7 +649,7 @@ export default function ChatgptWebPool() {
             </Descriptions>,
           }, {
             key: 'help', label: '工作方式', children: <div className="admin-note">
-              注册在本项目完成，账号同步给远端使用。Web 注册只取 AT，不接手机短信，不补 RT，不自动外传其他平台。<br />
+              注册在本项目完成，账号同步给远端使用。Web 注册只取 AT，不接手机短信、不补 RT；接码补库补到 RT 后可手动上传 Sub2API，其他平台仍不自动外传。<br />
               收到通知后保存并合并待办，忙后复核；定时检查每 {config.interval_minutes} 分钟兜底。通知被接受不等于补号成功。<br />
               图片额度来自远端最后记录，未知不会按 0 处理；发送端阈值应与这里的策略一致。
             </div>,
@@ -653,13 +683,14 @@ export default function ChatgptWebPool() {
         <Descriptions.Item label="策略">低于 {confirmSettings?.refill_below || confirmSettings?.target_value} 开始，补至 {confirmSettings?.target_value}</Descriptions.Item>
         <Descriptions.Item label="每日上限">{confirmSettings?.daily_registration_limit === 0 ? '不限' : `${confirmSettings?.daily_registration_limit} 次尝试（UTC）`}</Descriptions.Item>
         <Descriptions.Item label="每轮上限">{limitLabel(confirmSettings?.max_attempts_per_run)}</Descriptions.Item>
+        <Descriptions.Item label="新账号 2FA">{confirmSettings?.bind_2fa === false ? '不绑定' : '自动绑定 TOTP'}</Descriptions.Item>
         <Descriptions.Item label="连续失败上限">{confirmSettings?.max_consecutive_failures === 0 ? '不限（不按连续失败次数停止）' : `${limitLabel(confirmSettings?.max_consecutive_failures)}后停止本轮`}</Descriptions.Item>
       </Descriptions>
       {confirmSettings?.max_attempts_per_run === 0 && confirmSettings.max_consecutive_failures === 0 ? <Paragraph type="warning" style={{ marginTop: 12 }}>每轮与连续失败均不限，可能持续注册并重复产生邮箱费用；每日上限为 0 时也不限制当天次数。目标达标、手动停止、配置变更或额度/请求异常仍会结束。</Paragraph> : null}
       <Text type="secondary" style={{ fontSize: 12 }}>{confirmation?.type === 'run' ? '使用已保存配置，不会保存当前修改。' : enableTransition ? '保存后启用实时通知与定时兜底，额度不足时可能开始补号。' : '保存后后续轮次使用新策略，不额外触发一次任务。'}</Text>
     </Modal>
     <Drawer title="Web 池任务日志" open={Boolean(logTask)} onClose={() => setLogTask(null)} width={800} destroyOnClose>
-      {logTask ? <TaskLogPanel key={logTask.id} taskId={logTask.id} kind={logTask.kind} onDone={onLogDone} /> : null}
+      {logTask ? <TaskLogPanel key={logTask.id} taskId={logTask.id} kind={logTask.kind} childTaskIds={selectedTask?.meta?.child_task_ids} onDone={onLogDone} /> : null}
     </Drawer>
   </div>
 }

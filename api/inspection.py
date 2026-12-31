@@ -25,6 +25,7 @@ from core.task_runtime import AttemptResult
 from services.inspection_service import (
     InspectionSettings,
     inspect_account,
+    prepare_ccfp_batch,
     select_account_ids,
     update_settings,
 )
@@ -40,11 +41,20 @@ class InspectionConfigUpdate(BaseModel):
 class InspectionRunRequest(BaseModel):
     account_ids: list[int] = Field(default_factory=list)
     statuses: list[str] | str | None = None
+    plus_status: list[str] | str | None = None
+    sms_verified: Optional[str] = None
+    two_factor_status: list[str] | str | None = None
+    quality_status: list[str] | str | None = None
+    cleanup_status: list[str] | str | None = None
     email_filter: Optional[str] = None
     max_accounts: Optional[int] = Field(default=None, ge=0, le=5000)
     concurrency: Optional[int] = None
     delay_seconds: Optional[float] = None
     probe_enabled: Optional[bool] = None
+    ccfp_enabled: Optional[bool] = None
+    ccfp_level: Optional[str] = None
+    ccfp_model: Optional[str] = None
+    ccfp_auto_mark_questionable: Optional[bool] = None
     backfill_rt_enabled: Optional[bool] = None
     backfill_allow_login: Optional[bool] = None
     only_missing_rt: Optional[bool] = None
@@ -61,10 +71,19 @@ def _settings_overrides(req: InspectionRunRequest) -> dict[str, Any]:
         key: value
         for key, value in {
             "email_filter": req.email_filter,
+            "plus_status": req.plus_status,
+            "sms_verified": req.sms_verified,
+            "two_factor_status": req.two_factor_status,
+            "quality_status": req.quality_status,
+            "cleanup_status": req.cleanup_status,
             "max_accounts": req.max_accounts,
             "concurrency": req.concurrency,
             "delay_seconds": req.delay_seconds,
             "probe_enabled": req.probe_enabled,
+            "ccfp_enabled": req.ccfp_enabled,
+            "ccfp_level": req.ccfp_level,
+            "ccfp_model": req.ccfp_model,
+            "ccfp_auto_mark_questionable": req.ccfp_auto_mark_questionable,
             "backfill_rt_enabled": req.backfill_rt_enabled,
             "backfill_allow_login": req.backfill_allow_login,
             "only_missing_rt": req.only_missing_rt,
@@ -114,13 +133,14 @@ def _validate_run_settings(settings: InspectionSettings) -> None:
     if not any(
         (
             settings.probe_enabled,
+            settings.ccfp_enabled,
             settings.backfill_rt_enabled,
             settings.upload_cpa,
             settings.upload_sub2api,
             settings.chat2api_enabled,
         )
     ):
-        raise HTTPException(400, "至少启用测活、补 RT 或一种上传动作")
+        raise HTTPException(400, "至少启用测活、降智检测、补 RT 或一种上传动作")
 
 
 def _create_inspection_task(
@@ -158,6 +178,19 @@ def _run_inspection(
     settings: InspectionSettings,
     proxy: Optional[str],
 ) -> None:
+    ccfp_batch = None
+    if settings.ccfp_enabled:
+        try:
+            ccfp_batch = prepare_ccfp_batch(settings)
+            _log(
+                task_id,
+                "降智检测已启用: "
+                f"seed={ccfp_batch.seed}, level={ccfp_batch.level}, "
+                f"{ccfp_batch.task_count} 题, model={ccfp_batch.model}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log(task_id, f"[FAIL] 降智检测题单生成失败，本轮跳过降智检测: {exc}")
+
     def _handle(*, account_id, fields, proxy: Optional[str], control, attempt_id) -> AttemptResult:
         email = str(fields.get("email") or "")
         _log(task_id, f"开始巡检 {email or f'账号 #{account_id}'}")
@@ -169,6 +202,7 @@ def _run_inspection(
             log_fn=lambda msg: _log(task_id, f"  {msg}"),
             task_control=control,
             attempt_id=attempt_id,
+            ccfp_batch=ccfp_batch,
         )
 
     _run_account_batch_task(
@@ -204,6 +238,11 @@ def enqueue_inspection_task(
         email_filter=selected_email,
         max_accounts=max(0, int(selected_max or 0)),
         only_sms_verified=settings.only_sms_verified,
+        plus_status=settings.plus_status,
+        sms_verified=settings.sms_verified,
+        two_factor_status=settings.two_factor_status,
+        quality_status=settings.quality_status,
+        cleanup_status=settings.cleanup_status,
     )
     if not ids:
         if reject_empty:

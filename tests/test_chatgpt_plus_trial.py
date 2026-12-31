@@ -13,8 +13,10 @@ from platforms.chatgpt.status_probe import (
 from services.chatgpt_account_state import (
     account_plus_status,
     account_sms_verified,
+    account_two_factor_state,
     filter_accounts_by_plus_status,
     filter_accounts_by_sms_verified,
+    filter_accounts_by_two_factor_status,
 )
 
 
@@ -108,6 +110,46 @@ class PlusTrialClassifyTests(unittest.TestCase):
         )
 
         self.assertEqual(verdict["status"], "plus_active")
+
+    def test_active_team_workspace_wins_when_default_account_is_free(self):
+        body = {
+            "accounts": {
+                "default": {
+                    "account": {"account_id": "personal-free", "plan_type": "free"},
+                    "entitlement": {"has_active_subscription": False},
+                },
+                "team-workspace": {
+                    "account": {
+                        "account_id": "team-workspace",
+                        "name": "Team Pool",
+                        "plan_type": "team",
+                        "plan_display_name": "Business",
+                        "structure": "workspace",
+                    },
+                    "entitlement": {
+                        "has_active_subscription": True,
+                        "subscription_plan": "chatgptbusinessplan",
+                    },
+                },
+            },
+            "account_ordering": ["default", "team-workspace"],
+        }
+        text = json.dumps(body)
+        result = ProbeHTTPResult(
+            status_code=200,
+            headers={},
+            body_text=text,
+            body_json=body,
+            error_code="",
+            message="ok",
+        )
+
+        verdict = classify_plus_trial(result)
+
+        self.assertEqual(verdict["status"], "team_active")
+        self.assertEqual(verdict["plan"], "team")
+        self.assertEqual(verdict["workspace_account_id"], "team-workspace")
+        self.assertEqual(verdict["workspace_name"], "Team Pool")
 
     def test_deactivated_flag_is_a_ban(self):
         verdict = classify_plus_trial(
@@ -231,6 +273,22 @@ class _Row:
 
 
 class PlusStatusFilterTests(unittest.TestCase):
+    def test_inactive_overrides_both_stale_workspace_and_local_subscription(self):
+        from services.inspection_service import InspectionSettings
+
+        rows = [_Row({
+            "chatgpt_team": {"status": status, "workspace_id": "old"},
+            "plus_check": {"status": "team_active", "workspace_id": "old", "workspace_kind": "team"},
+            "chatgpt_local": {"subscription": {"plan": "enterprise"}},
+        }) for status in ("inactive", "cancelled", "expired", "deleted")]
+        rows.append(_Row({"plus_check": {"status": "team_inactive", "workspace_id": "old", "workspace_plan": "team"}}))
+        self.assertEqual(filter_accounts_by_plus_status(rows, "team_active"), [])
+        self.assertEqual(filter_accounts_by_plus_status(rows, "team_inactive"), rows)
+        settings = InspectionSettings().with_overrides({"plus_status": ["team_inactive"]})
+        self.assertEqual(settings.plus_status, ("team_inactive",))
+        verdict = classify_plus_trial(_rejected(403, "deactivated_workspace", "deactivated_workspace"))
+        self.assertNotEqual(verdict["status"], "banned")
+
     def test_account_without_a_check_counts_as_unchecked(self):
         self.assertEqual(account_plus_status(_Row({})), "unchecked")
         self.assertEqual(account_plus_status(_Row({"plus_check": "junk"})), "unchecked")
@@ -246,6 +304,24 @@ class PlusStatusFilterTests(unittest.TestCase):
         self.assertEqual(len(filter_accounts_by_plus_status(rows, "unchecked")), 1)
         self.assertEqual(len(filter_accounts_by_plus_status(rows, "")), 3)
 
+    def test_legacy_team_workspace_survives_a_newer_free_status(self):
+        row = _Row(
+            {
+                "plus_check": {
+                    "status": "free",
+                    "workspace_account_id": "workspace-team",
+                    "workspace_plan_type": "Business",
+                    "checked_at": "2026-12-09T12:00:00+00:00",
+                }
+            }
+        )
+
+        self.assertEqual(account_plus_status(row), "team_active")
+        self.assertEqual(
+            filter_accounts_by_plus_status([row], "team_active"),
+            [row],
+        )
+
     def test_sms_filter_treats_missing_records_as_not_verified(self):
         rows = [
             _Row({"sms_verification": {"verified": True}}),
@@ -259,6 +335,23 @@ class PlusStatusFilterTests(unittest.TestCase):
         self.assertEqual(filter_accounts_by_sms_verified(rows, "true"), [rows[0]])
         self.assertEqual(filter_accounts_by_sms_verified(rows, "false"), rows[1:])
         self.assertEqual(filter_accounts_by_sms_verified(rows, ""), rows)
+
+    def test_two_factor_filter_separates_unbound_pending_and_bound_accounts(self):
+        rows = [
+            _Row({}),
+            _Row({"totp_secret": "PENDING-SECRET", "chatgpt_2fa": {"bound": False}}),
+            _Row({"totp_secret": "BOUND-SECRET"}),
+            _Row({"chatgpt_2fa": {"bound": True}}),
+        ]
+
+        self.assertEqual(
+            [account_two_factor_state(row) for row in rows],
+            ["unbound", "pending", "bound", "bound"],
+        )
+        self.assertEqual(filter_accounts_by_two_factor_status(rows, "unbound"), [rows[0]])
+        self.assertEqual(filter_accounts_by_two_factor_status(rows, "pending"), [rows[1]])
+        self.assertEqual(filter_accounts_by_two_factor_status(rows, "bound"), rows[2:])
+        self.assertEqual(filter_accounts_by_two_factor_status(rows, ""), rows)
 
 
 class PlusTrialEndpointTests(unittest.TestCase):
@@ -288,6 +381,7 @@ class PlusTrialEndpointTests(unittest.TestCase):
             eligible.set_extra({
                 "plus_check": {"status": "trial_eligible", "label": "可领首月免费"},
                 "sms_verification": {"verified": True, "country": "1"},
+                "bound_email": "member@example.com",
             })
             plain = AccountModel(
                 platform="chatgpt", email="plain@example.com", password="pw", status="registered"
@@ -325,6 +419,20 @@ class PlusTrialEndpointTests(unittest.TestCase):
 
         self.assertEqual([item["email"] for item in verified["items"]], ["eligible@example.com"])
         self.assertEqual([item["email"] for item in unverified["items"]], ["plain@example.com"])
+
+    def test_team_invite_list_returns_only_the_selected_verified_accounts_bound_email(self):
+        verified_id = self._account_id("eligible@example.com")
+        response = self.client.post("/accounts/team-invite-emails", json={"account_ids": [verified_id]})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"emails": ["member@example.com"]})
+
+        mixed = self.client.post(
+            "/accounts/team-invite-emails",
+            json={"account_ids": [verified_id, self._account_id("plain@example.com")]},
+        )
+        self.assertEqual(mixed.status_code, 400)
+        self.assertIn("没有已接码记录", mixed.json()["detail"])
 
     def test_list_filters_by_plus_status(self):
         eligible = self.client.get("/accounts", params={"plus_status": "trial_eligible"}).json()

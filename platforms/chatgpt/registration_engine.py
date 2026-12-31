@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from core.base_mailbox import BaseMailbox
-from core.task_runtime import TaskInterruption
+from core.task_runtime import FatalPoolRegisterError, TaskInterruption
 from platforms.chatgpt.protocol import AuthFlow, AuthResult, Config
 from platforms.chatgpt.protocol.auth_flow import PhoneVerificationRequiredError
 from platforms.chatgpt.protocol.mailbox_adapter import MailboxProviderAdapter
@@ -134,7 +134,6 @@ class ChatGPTRegistrationEngine:
         if self.web_only:
             self.mode = REGISTRATION_MODE_ACCESS_TOKEN_ONLY
             self.register_flow = REGISTER_FLOW_EMAIL
-            self.bind_2fa = False
         self.flow: Optional[AuthFlow] = None
         self.two_factor: Optional[TwoFactorBindResult] = None
 
@@ -152,16 +151,19 @@ class ChatGPTRegistrationEngine:
             # 协议中的兜底分支可能吞掉异常，正常返回也必须检查持久标记。
             if self.web_only and getattr(flow, "_phone_verification_required", False):
                 raise PhoneVerificationRequiredError()
-        except TaskInterruption:
+        except (TaskInterruption, FatalPoolRegisterError):
             raise
         except Exception as exc:
             registration = self._salvage(flow, exc)
+            if not registration.success:
+                self._quarantine_if_poisoned(flow, provider, exc)
             self._set_mailbox_status(provider, "used" if registration.success else "failed")
             return self._attach_mailbox_credentials(registration, provider)
 
         registration = RegistrationResult.from_auth_result(result)
         # Web 池上传只接受 access_token；只有 session/RT 的号在远端无法入池，不能算成功。
         if self.web_only and not str(result.access_token or "").strip():
+            self._quarantine_if_poisoned(flow, provider, None)
             self._set_mailbox_status(provider, "failed")
             return self._attach_mailbox_credentials(
                 RegistrationResult(
@@ -263,6 +265,55 @@ class ChatGPTRegistrationEngine:
             if provider_name:
                 registration.metadata["mail_provider"] = provider_name
         return registration
+
+    _POISONED_AUTH_METHOD_MARKER = "not the authentication method you used during sign up"
+    _TRANSIENT_FAILURE_MARKERS = (
+        "429",
+        "rate_limit",
+        "too many requests",
+        "timeout",
+        "timed out",
+        "connection",
+        "proxy",
+        "502",
+        "503",
+        "504",
+        "warmup 失败",
+        "invalid_state",
+    )
+
+    def _quarantine_if_poisoned(
+        self,
+        flow: AuthFlow,
+        provider: Optional[MailboxProviderAdapter],
+        exc: Optional[Exception],
+    ) -> None:
+        """OpenAI 明确判定该邮箱不可注册/已有账号且登录失败时，隔离出可用池避免死循环。"""
+        if provider is None or getattr(provider, "account", None) is None:
+            return
+        if isinstance(exc, PhoneVerificationRequiredError) or getattr(
+            flow, "_phone_verification_required", False
+        ):
+            return
+        error_text = str(exc or "").strip()
+        error_lower = error_text.lower()
+        reason = ""
+        if self._POISONED_AUTH_METHOD_MARKER in error_lower:
+            reason = "OpenAI 认证方式冲突（该邮箱已通过非密码方式注册）"
+        elif getattr(flow, "_is_existing_account", False) and not any(
+            marker in error_lower for marker in self._TRANSIENT_FAILURE_MARKERS
+        ):
+            reason = "OpenAI 识别为已有账号且无法获取可用凭证"
+        if not reason:
+            return
+        mark_dead = getattr(provider, "mark_dead", None)
+        if callable(mark_dead):
+            mark_dead(reason)
+            return
+        mailbox = getattr(provider, "_mailbox", None)
+        quarantine = getattr(mailbox, "quarantine_account", None)
+        if callable(quarantine):
+            quarantine(provider.account, reason=reason)
 
     @staticmethod
     def _set_mailbox_status(
@@ -367,6 +418,11 @@ class ChatGPTRegistrationEngine:
         """把绑定结果记进 metadata，账号表里能看出这号试过没、成没成。"""
         if self.two_factor is None:
             return registration
+        secret = str(self.two_factor.secret or "").strip()
+        if not secret:
+            secret = str(getattr(getattr(self, "flow", None), "result", None).totp_secret or "").strip()
+        if secret:
+            registration.metadata["totp_secret"] = secret
         registration.metadata["chatgpt_2fa"] = {
             "bound": self.two_factor.ok or self.two_factor.already_bound,
             "message": self.two_factor.summary(),
@@ -459,14 +515,20 @@ class ChatGPTRegistrationEngine:
         has_credentials = bool(result.access_token or result.session_token or result.refresh_token)
         web_missing_at = self.web_only and not str(result.access_token or "").strip()
         if phone_required or web_missing_at or not has_credentials:
-            if web_missing_at and not phone_required:
-                exc = RuntimeError("Web-only 注册未取得 access_token，不能上传到 Web 池")
+            retryable = bool(getattr(exc, "retryable", True))
+            if web_missing_at and has_credentials and not phone_required and retryable:
+                raw_error = str(exc).strip()
+                message = "Web-only 注册未取得 access_token，不能上传到 Web 池"
+                if raw_error and "Web-only 注册未取得 access_token" not in raw_error:
+                    exc = RuntimeError(f"{message}：{raw_error}")
+                elif not raw_error:
+                    exc = RuntimeError(message)
             return RegistrationResult(
                 success=False,
                 email=getattr(result, "bound_email", "") or result.email or self.email,
                 password=result.password or self.password,
                 error_message=str(exc),
-                retryable=False if web_missing_at else bool(getattr(exc, "retryable", True)),
+                retryable=retryable and not phone_required and not (web_missing_at and has_credentials),
             )
 
         needs_refresh_token = self.mode == REGISTRATION_MODE_REFRESH_TOKEN

@@ -23,6 +23,7 @@ class _FakeController:
         self.rented: list[str] = []
         self.refunds: list[str] = []
         self.cleanups = 0
+        self.country_rejections = 0
 
     def get_phone(self) -> str:
         phone = f"+234900000{len(self.rented):04d}"
@@ -31,6 +32,9 @@ class _FakeController:
 
     def mark_send_failed(self, reason: str = "") -> None:
         self.refunds.append(reason)
+
+    def mark_country_rejected(self) -> None:
+        self.country_rejections += 1
 
     def mark_send_succeeded(self) -> None:
         pass
@@ -96,6 +100,20 @@ class AddPhoneSmsLoopTests(unittest.TestCase):
             flow._do_sms_loop(ctrl)
 
         self.assertEqual(len(ctrl.rented), 3)
+        self.assertEqual(ctrl.country_rejections, 3)
+
+    def test_phone_number_in_use_from_openai_rotates_instead_of_stopping(self):
+        """真实返回文案带空格和 phone_number_in_use，必须认成拒号而不是同错熔断。"""
+        ctrl = _FakeController(max_attempts=5)
+        flow = _flow(RuntimeError(
+            "Phone number already in use. Please use a different phone number. phone_number_in_use"
+        ))
+
+        with self.assertRaises(RuntimeError):
+            flow._do_sms_loop(ctrl)
+
+        self.assertEqual(len(ctrl.rented), 5)
+        self.assertEqual(ctrl.country_rejections, 5)
 
     def test_rate_limit_stops_the_whole_round(self):
         ctrl = _FakeController(max_attempts=30)

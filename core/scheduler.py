@@ -21,6 +21,7 @@ class Scheduler:
         self._last_inspection_at = 0.0
         self._last_sms_stock_at = 0.0
         self._last_web_pool_at = 0.0
+        self._last_history_at = 0.0
 
     def start(self):
         if os.getenv("APP_ENABLE_SCHEDULER", "1").lower() in {"0", "false", "no", "off"}:
@@ -38,6 +39,7 @@ class Scheduler:
         self._last_inspection_at = 0.0
         self._last_sms_stock_at = now
         self._last_web_pool_at = now
+        self._last_history_at = now
         self._wake_event.clear()
 
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -84,6 +86,21 @@ class Scheduler:
         from api.sms_stock import enqueue
 
         return enqueue(trigger="schedule")
+
+    def prune_history(self):
+        from api import tasks
+        from services.task_history import HistoryPolicy, prune_task_history
+        from services.web_pool_events import status
+
+        policy = HistoryPolicy.from_env()
+        with tasks._log_io_lock:
+            protected = tasks._task_store.prepare_history_cleanup(
+                keep=tasks._dirty_task_ids, before=time.time() - 300
+            )
+        active_id = status()["active_task_id"]
+        if active_id:
+            protected.add(active_id)
+        return prune_task_history(engine, policy, protected_ids=protected, should_continue=lambda: self._running)
 
     def _loop(self):
         while self._running:
@@ -133,6 +150,14 @@ class Scheduler:
                         print(f"[Scheduler] Web 号池: {result.get('task_id') or result.get('reason')}")
                     except Exception as e:
                         print(f"[Scheduler] Web 号池错误: {type(e).__name__}")
+                if now - self._last_history_at >= 300:
+                    self._last_history_at = now
+                    try:
+                        removed = self.prune_history()
+                        if any(removed.values()):
+                            print(f"[Scheduler] 历史任务清理完成 {removed}")
+                    except Exception as exc:
+                        print(f"[Scheduler] [WARN] 历史任务清理中断，下轮复查（{type(exc).__name__}）")
             except Exception as e:
                 # 配置/数据库异常也不能让调度线程静默退出。
                 print(f"[Scheduler] 调度循环错误: {e}")

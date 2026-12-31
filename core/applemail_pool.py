@@ -172,7 +172,6 @@ def resolve_applemail_pool_path(
     pool_dir: str | None = None,
 ) -> Path:
     base_dir = _normalize_pool_dir(pool_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
 
     raw_file = str(pool_file or "").strip()
     if raw_file:
@@ -208,7 +207,9 @@ def load_applemail_pool_records(
 ) -> tuple[Path, list[dict[str, str]]]:
     path = resolve_applemail_pool_path(pool_file=pool_file, pool_dir=pool_dir)
     content = path.read_text(encoding="utf-8", errors="ignore")
-    records = parse_applemail_pool_content(content)
+    # 删除最后一条后文件会成为 []；读取空池应得到真实的零条记录。
+    text = content.strip()
+    records = [] if not text or text == "[]" else parse_applemail_pool_content(content)
     return path, records
 
 
@@ -243,6 +244,8 @@ def take_next_applemail_record(
     pool_dir: str | None = None,
 ) -> tuple[Path, dict[str, str]]:
     path, records = load_applemail_pool_records(pool_file=pool_file, pool_dir=pool_dir)
+    if not records:
+        raise RuntimeError("小苹果邮箱池为空，请先导入邮箱")
     key = str(path.resolve())
     with _POOL_CURSOR_LOCK:
         index = _POOL_CURSORS.get(key, 0)

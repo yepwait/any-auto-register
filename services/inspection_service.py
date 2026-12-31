@@ -19,6 +19,7 @@ from sqlmodel import Session, select
 from core.config_store import config_store
 from core.db import AccountModel, engine
 from core.task_runtime import AttemptResult, SkipCurrentAttemptRequested, StopTaskRequested
+from services.chatgpt_account_purpose import is_web_pool_account
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,10 @@ INSPECTION_CONFIG_KEYS = {
     "inspection_concurrency",
     "inspection_delay_seconds",
     "inspection_probe_enabled",
+    "inspection_ccfp_enabled",
+    "inspection_ccfp_level",
+    "inspection_ccfp_model",
+    "inspection_ccfp_auto_mark_questionable",
     "inspection_backfill_rt_enabled",
     "inspection_backfill_allow_login",
     "inspection_only_missing_rt",
@@ -39,6 +44,11 @@ INSPECTION_CONFIG_KEYS = {
     "inspection_chat2api_url",
     "inspection_chat2api_token",
     "inspection_account_statuses",
+    "inspection_plus_status",
+    "inspection_sms_verified",
+    "inspection_two_factor_status",
+    "inspection_quality_status",
+    "inspection_cleanup_status",
     "inspection_email_filter",
     "inspection_max_accounts",
 }
@@ -52,6 +62,29 @@ ALLOWED_STATUSES = {
     "expired",
     "deleted",
     "banned",
+}
+
+PLUS_FILTER_VALUES = {
+    "team_active",
+    "team_inactive",
+    "trial_eligible",
+    "plus_active",
+    "free",
+    "banned",
+    "token_invalid",
+    "unchecked",
+}
+SMS_FILTER_VALUES = {"true", "false"}
+TWO_FACTOR_FILTER_VALUES = {"unbound", "pending", "bound"}
+QUALITY_FILTER_VALUES = {"unmarked", "normal", "degraded", "rate_limited", "both", "marked"}
+CLEANUP_FILTER_VALUES = {
+    "deletable",
+    "openai_deleted",
+    "mailbox_locked",
+    "marked",
+    "recoverable",
+    "review",
+    "unknown",
 }
 
 
@@ -100,6 +133,26 @@ def _parse_statuses(value: Any) -> tuple[str, ...]:
     return tuple(result or DEFAULT_STATUSES)
 
 
+def _parse_filter(value: Any, allowed: set[str]) -> str:
+    text = _text(value).lower()
+    return text if text in allowed else ""
+
+
+def _parse_filter_values(value: Any, allowed: set[str]) -> tuple[str, ...]:
+    if isinstance(value, str) or value is None:
+        raw_items = _text(value).replace("，", ",").split(",")
+    elif isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray, dict)):
+        raw_items = value
+    else:
+        raw_items = []
+    result: list[str] = []
+    for item in raw_items:
+        text = _text(item).lower()
+        if text in allowed and text not in result:
+            result.append(text)
+    return tuple(result)
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -109,6 +162,11 @@ def _normalize_chat2api_protocol(value: Any) -> str:
     return protocol if protocol in {"chatgpt2api", "webhook"} else "chatgpt2api"
 
 
+def _normalize_ccfp_level(value: Any) -> str:
+    level = _text(value).lower()
+    return level if level in {"quick", "standard", "full"} else "quick"
+
+
 @dataclass(frozen=True)
 class InspectionSettings:
     enabled: bool = False
@@ -116,6 +174,10 @@ class InspectionSettings:
     concurrency: int = 1
     delay_seconds: float = 5.0
     probe_enabled: bool = True
+    ccfp_enabled: bool = False
+    ccfp_level: str = "quick"
+    ccfp_model: str = "gpt-5.5"
+    ccfp_auto_mark_questionable: bool = False
     backfill_rt_enabled: bool = False
     backfill_allow_login: bool = False
     only_missing_rt: bool = True
@@ -127,6 +189,11 @@ class InspectionSettings:
     chat2api_url: str = ""
     chat2api_token: str = ""
     account_statuses: tuple[str, ...] = DEFAULT_STATUSES
+    plus_status: tuple[str, ...] = ()
+    sms_verified: str = ""
+    two_factor_status: tuple[str, ...] = ()
+    quality_status: tuple[str, ...] = ()
+    cleanup_status: tuple[str, ...] = ()
     email_filter: str = ""
     max_accounts: int = 0
 
@@ -138,6 +205,13 @@ class InspectionSettings:
             concurrency=_int(config_store.get("inspection_concurrency", ""), 1, 1, 20),
             delay_seconds=_float(config_store.get("inspection_delay_seconds", ""), 5.0, 0.0, 3600.0),
             probe_enabled=_bool(config_store.get("inspection_probe_enabled", ""), True),
+            ccfp_enabled=_bool(config_store.get("inspection_ccfp_enabled", ""), False),
+            ccfp_level=_normalize_ccfp_level(config_store.get("inspection_ccfp_level", "")),
+            ccfp_model=_text(config_store.get("inspection_ccfp_model", ""), "gpt-5.5"),
+            ccfp_auto_mark_questionable=_bool(
+                config_store.get("inspection_ccfp_auto_mark_questionable", ""),
+                False,
+            ),
             backfill_rt_enabled=_bool(config_store.get("inspection_backfill_rt_enabled", ""), False),
             backfill_allow_login=_bool(config_store.get("inspection_backfill_allow_login", ""), False),
             only_missing_rt=_bool(config_store.get("inspection_only_missing_rt", ""), True),
@@ -149,6 +223,23 @@ class InspectionSettings:
             chat2api_url=_text(config_store.get("inspection_chat2api_url", "")),
             chat2api_token=_text(config_store.get("inspection_chat2api_token", "")),
             account_statuses=_parse_statuses(config_store.get("inspection_account_statuses", "")),
+            plus_status=_parse_filter_values(
+                config_store.get("inspection_plus_status", ""),
+                PLUS_FILTER_VALUES,
+            ),
+            sms_verified=_parse_filter(config_store.get("inspection_sms_verified", ""), SMS_FILTER_VALUES),
+            two_factor_status=_parse_filter_values(
+                config_store.get("inspection_two_factor_status", ""),
+                TWO_FACTOR_FILTER_VALUES,
+            ),
+            quality_status=_parse_filter_values(
+                config_store.get("inspection_quality_status", ""),
+                QUALITY_FILTER_VALUES,
+            ),
+            cleanup_status=_parse_filter_values(
+                config_store.get("inspection_cleanup_status", ""),
+                CLEANUP_FILTER_VALUES,
+            ),
             email_filter=_text(config_store.get("inspection_email_filter", "")),
             max_accounts=_int(config_store.get("inspection_max_accounts", ""), 0, 0, 5000),
         )
@@ -163,6 +254,10 @@ class InspectionSettings:
             "concurrency",
             "delay_seconds",
             "probe_enabled",
+            "ccfp_enabled",
+            "ccfp_level",
+            "ccfp_model",
+            "ccfp_auto_mark_questionable",
             "backfill_rt_enabled",
             "backfill_allow_login",
             "only_missing_rt",
@@ -174,6 +269,11 @@ class InspectionSettings:
             "chat2api_url",
             "chat2api_token",
             "account_statuses",
+            "plus_status",
+            "sms_verified",
+            "two_factor_status",
+            "quality_status",
+            "cleanup_status",
             "email_filter",
             "max_accounts",
         ):
@@ -181,6 +281,15 @@ class InspectionSettings:
                 values[name] = overrides[name]
         if "account_statuses" in values:
             values["account_statuses"] = _parse_statuses(values["account_statuses"])
+        for name, allowed in (
+            ("plus_status", PLUS_FILTER_VALUES),
+            ("sms_verified", SMS_FILTER_VALUES),
+            ("two_factor_status", TWO_FACTOR_FILTER_VALUES),
+            ("quality_status", QUALITY_FILTER_VALUES),
+            ("cleanup_status", CLEANUP_FILTER_VALUES),
+        ):
+            if name in values:
+                values[name] = _parse_filter_values(values[name], allowed)
         if "interval_minutes" in values:
             values["interval_minutes"] = _int(values["interval_minutes"], self.interval_minutes, 1, 10080)
         if "concurrency" in values:
@@ -192,6 +301,8 @@ class InspectionSettings:
         for name in (
             "enabled",
             "probe_enabled",
+            "ccfp_enabled",
+            "ccfp_auto_mark_questionable",
             "backfill_rt_enabled",
             "backfill_allow_login",
             "only_missing_rt",
@@ -204,6 +315,10 @@ class InspectionSettings:
                 values[name] = _bool(values[name], getattr(self, name))
         if "chat2api_protocol" in values:
             values["chat2api_protocol"] = _normalize_chat2api_protocol(values["chat2api_protocol"])
+        if "ccfp_level" in values:
+            values["ccfp_level"] = _normalize_ccfp_level(values["ccfp_level"])
+        if "ccfp_model" in values:
+            values["ccfp_model"] = _text(values["ccfp_model"], "gpt-5.5")
         if "chat2api_url" in values:
             values["chat2api_url"] = _text(values["chat2api_url"])
         if "chat2api_token" in values:
@@ -220,6 +335,10 @@ class InspectionSettings:
             "concurrency": self.concurrency,
             "delay_seconds": self.delay_seconds,
             "probe_enabled": self.probe_enabled,
+            "ccfp_enabled": self.ccfp_enabled,
+            "ccfp_level": self.ccfp_level,
+            "ccfp_model": self.ccfp_model,
+            "ccfp_auto_mark_questionable": self.ccfp_auto_mark_questionable,
             "backfill_rt_enabled": self.backfill_rt_enabled,
             "backfill_allow_login": self.backfill_allow_login,
             "only_missing_rt": self.only_missing_rt,
@@ -232,6 +351,11 @@ class InspectionSettings:
             "chat2api_token_configured": bool(token),
             "chat2api_token_masked": (f"{token[:3]}***{token[-3:]}" if len(token) >= 7 else ("***" if token else "")),
             "account_statuses": list(self.account_statuses),
+            "plus_status": list(self.plus_status),
+            "sms_verified": self.sms_verified,
+            "two_factor_status": list(self.two_factor_status),
+            "quality_status": list(self.quality_status),
+            "cleanup_status": list(self.cleanup_status),
             "email_filter": self.email_filter,
             "max_accounts": self.max_accounts,
         }
@@ -248,6 +372,8 @@ def update_settings(data: dict[str, Any]) -> InspectionSettings:
         if key in {
             "inspection_enabled",
             "inspection_probe_enabled",
+            "inspection_ccfp_enabled",
+            "inspection_ccfp_auto_mark_questionable",
             "inspection_backfill_rt_enabled",
             "inspection_backfill_allow_login",
             "inspection_only_missing_rt",
@@ -259,6 +385,16 @@ def update_settings(data: dict[str, Any]) -> InspectionSettings:
             safe[key] = "1" if _bool(value) else "0"
         elif key == "inspection_account_statuses":
             safe[key] = ",".join(_parse_statuses(value))
+        elif key == "inspection_plus_status":
+            safe[key] = ",".join(_parse_filter_values(value, PLUS_FILTER_VALUES))
+        elif key == "inspection_sms_verified":
+            safe[key] = _parse_filter(value, SMS_FILTER_VALUES)
+        elif key == "inspection_two_factor_status":
+            safe[key] = ",".join(_parse_filter_values(value, TWO_FACTOR_FILTER_VALUES))
+        elif key == "inspection_quality_status":
+            safe[key] = ",".join(_parse_filter_values(value, QUALITY_FILTER_VALUES))
+        elif key == "inspection_cleanup_status":
+            safe[key] = ",".join(_parse_filter_values(value, CLEANUP_FILTER_VALUES))
         elif key == "inspection_interval_minutes":
             safe[key] = str(_int(value, 60, 1, 10080))
         elif key == "inspection_concurrency":
@@ -269,6 +405,10 @@ def update_settings(data: dict[str, Any]) -> InspectionSettings:
             safe[key] = str(_int(value, 0, 0, 5000))
         elif key == "inspection_chat2api_protocol":
             safe[key] = _normalize_chat2api_protocol(value)
+        elif key == "inspection_ccfp_level":
+            safe[key] = _normalize_ccfp_level(value)
+        elif key == "inspection_ccfp_model":
+            safe[key] = _text(value, "gpt-5.5")
         else:
             safe[key] = _text(value)
     if safe:
@@ -283,6 +423,11 @@ def select_account_ids(
     email_filter: str = "",
     max_accounts: int = 0,
     only_sms_verified: bool = False,
+    plus_status: Iterable[str] | str | None = None,
+    sms_verified: str = "",
+    two_factor_status: Iterable[str] | str | None = None,
+    quality_status: Iterable[str] | str | None = None,
+    cleanup_status: Iterable[str] | str | None = None,
 ) -> tuple[list[int], list[int]]:
     """返回 (匹配账号 ID, 请求中不存在的 ID)。"""
     requested: list[int] = []
@@ -312,16 +457,68 @@ def select_account_ids(
         if requested:
             query = query.where(AccountModel.id.in_(requested))
         rows = session.exec(query.order_by(AccountModel.id)).all()
-    # Web 反代号不参与 Codex 测活/补 RT/接码；它们由远端号池额度单独管理。
-    from services.chatgpt_account_purpose import is_web_pool_account
+    # Web 池账号默认由 Web 池维护单独管理；补到 RT 后按普通 RT 账号纳入巡检。
+    from services.chatgpt_account_state import account_refresh_token
 
-    rows = [row for row in rows if not is_web_pool_account(row)]
+    rows = [
+        row
+        for row in rows
+        if not is_web_pool_account(row)
+        or (
+            account_refresh_token(row)
+            and _text(row.status).lower() not in {"deleted", "banned", "expired"}
+        )
+    ]
     if needle:
         rows = [row for row in rows if needle in _text(row.email).lower()]
-    if only_sms_verified:
-        from services.chatgpt_account_state import account_sms_verified
+    from services.chatgpt_account_state import (
+        account_sms_verified,
+        filter_accounts_by_cleanup_status,
+        filter_accounts_by_plus_status,
+        filter_accounts_by_quality_status,
+        filter_accounts_by_sms_verified,
+        filter_accounts_by_two_factor_status,
+    )
 
+    if sms_verified in SMS_FILTER_VALUES:
+        rows = filter_accounts_by_sms_verified(rows, sms_verified)
+    elif only_sms_verified:
         rows = [row for row in rows if account_sms_verified(row)]
+
+    def _filter_any(
+        current: list,
+        values: tuple[str, ...],
+        filter_fn: Callable[[list, str], list],
+    ) -> list:
+        if not values:
+            return current
+        if len(values) == 1:
+            return filter_fn(current, values[0])
+        keep = set()
+        for value in values:
+            keep.update(id(row) for row in filter_fn(current, value))
+        return [row for row in current if id(row) in keep]
+
+    rows = _filter_any(
+        rows,
+        _parse_filter_values(plus_status, PLUS_FILTER_VALUES),
+        filter_accounts_by_plus_status,
+    )
+    rows = _filter_any(
+        rows,
+        _parse_filter_values(two_factor_status, TWO_FACTOR_FILTER_VALUES),
+        filter_accounts_by_two_factor_status,
+    )
+    rows = _filter_any(
+        rows,
+        _parse_filter_values(quality_status, QUALITY_FILTER_VALUES),
+        filter_accounts_by_quality_status,
+    )
+    rows = _filter_any(
+        rows,
+        _parse_filter_values(cleanup_status, CLEANUP_FILTER_VALUES),
+        filter_accounts_by_cleanup_status,
+    )
     if max_accounts > 0:
         rows = rows[:max_accounts]
     found = [int(row.id) for row in rows if row.id is not None]
@@ -376,7 +573,13 @@ def _load_current_account(account_id: int) -> AccountModel | None:
         return copy
 
 
-def _persist_probe(account_id: int, probe: dict[str, Any], credential_source: Any = None) -> None:
+def _persist_probe(
+    account_id: int,
+    probe: dict[str, Any],
+    credential_source: Any = None,
+    apply_status: bool = True,
+    allow_status_downgrade: bool = True,
+) -> None:
     from services.chatgpt_sync import update_account_model_local_probe
 
     with Session(engine) as session:
@@ -388,6 +591,8 @@ def _persist_probe(account_id: int, probe: dict[str, Any], credential_source: An
                 session=session,
                 commit=True,
                 credential_source=credential_source,
+                apply_status=apply_status,
+                allow_status_downgrade=allow_status_downgrade,
             )
 
 
@@ -405,6 +610,58 @@ def _persist_sync_result(account_id: int, provider: str, ok: bool, message: str)
             update_account_model_cpa_sync(row, ok, message, session=session, commit=True)
         else:
             update_account_model_sub2api_sync(row, ok, message, session=session, commit=True)
+
+
+def prepare_ccfp_batch(settings: InspectionSettings) -> Any:
+    """Create one CCFP sheet for the whole inspection run."""
+
+    if not settings.ccfp_enabled:
+        return None
+    from services import ccfingerprint_check as ccfp
+
+    return ccfp.build_batch(
+        settings.ccfp_level,
+        settings.ccfp_model,
+        auto_mark_questionable=settings.ccfp_auto_mark_questionable,
+    )
+
+
+def _run_inspection_ccfp(
+    account_id: int,
+    current: AccountModel,
+    batch: Any,
+    proxy: Optional[str],
+) -> tuple[Any, str]:
+    """Run CCFP and persist both its credential refresh and quality verdict."""
+
+    from services import ccfingerprint_check as ccfp
+
+    result = ccfp.check_account(
+        account_id=account_id,
+        email=_text(current.email),
+        user_id=_text(current.user_id),
+        token=_text(current.token),
+        extra=current.get_extra(),
+        proxy=proxy,
+        model=batch.model,
+        level=batch.level,
+        seed=batch.seed,
+        sheet_text=batch.sheet_text,
+        task_count=batch.task_count,
+        auto_mark_questionable=batch.auto_mark_questionable,
+        min_answered_ratio=batch.min_answered_ratio,
+        timeout_seconds=batch.timeout_seconds,
+        max_output_tokens=batch.max_output_tokens,
+        reasoning_effort=batch.reasoning_effort,
+    )
+    with Session(engine) as session:
+        row = session.get(AccountModel, account_id)
+        if row is None:
+            raise ValueError(f"账号 #{account_id} 已被删除，无法保存降智检测结果")
+        final_mark = ccfp.apply_result_to_account(row, result)
+        session.add(row)
+        session.commit()
+    return result, final_mark
 
 
 def _validate_webhook_url(value: str) -> str:
@@ -518,6 +775,7 @@ def inspect_account(
     log_fn: Callable[[str], None],
     task_control: Any = None,
     attempt_id: Any = None,
+    ccfp_batch: Any = None,
 ) -> AttemptResult:
     """执行一个账号的巡检步骤（同账号串行，避免与手动补 RT 并发轮换凭证）。"""
     from services.account_locks import get_account_lock
@@ -531,6 +789,7 @@ def inspect_account(
             log_fn=log_fn,
             task_control=task_control,
             attempt_id=attempt_id,
+            ccfp_batch=ccfp_batch,
         )
 
 
@@ -543,6 +802,7 @@ def _inspect_account_impl(
     log_fn: Callable[[str], None],
     task_control: Any = None,
     attempt_id: Any = None,
+    ccfp_batch: Any = None,
 ) -> AttemptResult:
     account = _account_object(fields)
     operational_errors: list[str] = []
@@ -561,12 +821,18 @@ def _inspect_account_impl(
         checkpoint()
         try:
             probe = probe_local_chatgpt_status(source, proxy=proxy)
-            _persist_probe(account_id, probe, credential_source=source)
+            _persist_probe(
+                account_id,
+                probe,
+                credential_source=source,
+                apply_status=True,
+                allow_status_downgrade=not is_web_pool_account(source),
+            )
             auth, codex = _probe_states(probe)
             detail = probe.get("auth") or {}
             log_fn(f"[测活] auth={auth}, codex={codex}, HTTP={detail.get('http_status', 0)}, error={detail.get('error_code') or '-'}")
             for refresh in detail.get("refresh_attempts") or []:
-                log_fn(f"[刷新] {refresh.get('strategy')}: {'已换取 AT' if refresh.get('ok') else refresh.get('error', '失败')}")
+                log_fn(f"[刷新] {refresh.get('strategy')}: {'已换取 AT' if refresh.get('ok') else refresh.get('error_code') or '失败'}")
             checkpoint()
         except (SkipCurrentAttemptRequested, StopTaskRequested):
             raise
@@ -660,8 +926,11 @@ def _inspect_account_impl(
             "extra": current.get_extra(),
         }
     )
+    web_pool = is_web_pool_account(current)
 
-    if settings.upload_cpa and not auth_blocked:
+    if web_pool and settings.upload_cpa:
+        log_fn("[CPA] Web 池账号不自动上传 CPA，跳过")
+    if settings.upload_cpa and not auth_blocked and not web_pool:
         if task_control is not None:
             task_control.checkpoint(attempt_id=attempt_id)
         try:
@@ -703,7 +972,9 @@ def _inspect_account_impl(
             operational_errors.append(f"Sub2API 上传异常: {type(exc).__name__}")
             log_fn(f"[FAIL] Sub2API 上传异常: {type(exc).__name__}")
 
-    if settings.chat2api_enabled and not auth_blocked:
+    if web_pool and settings.chat2api_enabled:
+        log_fn("[Chat2API] Web 池账号由号池维护单独同步，跳过巡检上传")
+    if settings.chat2api_enabled and not auth_blocked and not web_pool:
         if task_control is not None:
             task_control.checkpoint(attempt_id=attempt_id)
         try:
@@ -718,6 +989,40 @@ def _inspect_account_impl(
         except Exception as exc:  # noqa: BLE001
             operational_errors.append(f"Chat2API 上传异常: {type(exc).__name__}")
             log_fn(f"[FAIL] Chat2API 上传异常: {type(exc).__name__}")
+
+    if settings.ccfp_enabled and ccfp_batch is not None:
+        checkpoint()
+        try:
+            ccfp_current = _load_current_account(account_id)
+            if ccfp_current is None:
+                raise ValueError(f"账号 #{account_id} 不存在")
+            result, final_mark = _run_inspection_ccfp(
+                account_id,
+                ccfp_current,
+                ccfp_batch,
+                proxy,
+            )
+            if result.status == "rate_limited":
+                error = _text(result.error, "Codex 限流")
+                log_fn(f"[限流] 降智检测被 Codex 限流，已写标记: {error}")
+            elif result.status == "error":
+                error = _text(result.error, "未知错误")
+                log_fn(f"[FAIL] 降智检测: {error}")
+                operational_errors.append(f"降智检测失败: {error[:160]}")
+            else:
+                score = "-" if result.score is None else f"{result.score:g}"
+                log_fn(
+                    f"[降智] {result.verdict or 'unknown'} "
+                    f"score={score} 答案={result.answered}/{result.tasks} "
+                    f"标记={final_mark or '不变'}"
+                )
+        except (SkipCurrentAttemptRequested, StopTaskRequested):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            operational_errors.append(f"降智检测异常: {type(exc).__name__}")
+            log_fn(f"[FAIL] 降智检测异常: {type(exc).__name__}")
+        if task_control is not None:
+            checkpoint()
 
     if operational_errors:
         return AttemptResult.failed("；".join(operational_errors))

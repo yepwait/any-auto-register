@@ -1,5 +1,6 @@
 """导出接口：格式清单、勾选导出、按筛选导出。"""
 
+import json
 import unittest
 
 from fastapi import FastAPI
@@ -46,6 +47,8 @@ class ExportEndpointTests(unittest.TestCase):
 
         ids = [item["id"] for item in body["formats"]]
         self.assertIn("email_pw_2fa", ids)
+        self.assertIn("cpa_json", ids)
+        self.assertIn("sub2api_json", ids)
         self.assertIn(body["default"], ids)
 
     def test_selection_export_keeps_the_requested_order(self):
@@ -82,12 +85,63 @@ class ExportEndpointTests(unittest.TestCase):
         self.assertEqual(body["content"], SECRET)
         self.assertEqual(body["lines"], 1)
 
+    def test_two_factor_filter_is_applied_when_nothing_is_selected(self):
+        body = self.client.post(
+            "/accounts/export-text",
+            json={
+                "format": "email_pw",
+                "platform": "chatgpt",
+                "two_factor_status": "bound",
+            },
+        ).json()
+
+        self.assertEqual(body["total"], 1)
+        self.assertIn("bound@example.com", body["content"])
+        self.assertNotIn("plain@example.com", body["content"])
+
     def test_filename_matches_the_format(self):
         body = self.client.post(
             "/accounts/export-text", json={"format": "csv", "platform": "chatgpt"}
         ).json()
 
         self.assertTrue(body["filename"].endswith(".csv"))
+
+    def test_cpa_json_exports_one_upload_ready_object(self):
+        account_id = self._id_of("bound@example.com")
+
+        body = self.client.post(
+            "/accounts/export-text",
+            json={"format": "cpa_json", "platform": "chatgpt", "account_ids": [account_id]},
+        ).json()
+        payload = json.loads(body["content"])
+
+        self.assertEqual(payload["type"], "codex")
+        self.assertEqual(payload["email"], "bound@example.com")
+        self.assertEqual(payload["refresh_token"], "rt-1")
+
+    def test_sub2api_json_exports_one_create_account_payload(self):
+        account_id = self._id_of("bound@example.com")
+
+        body = self.client.post(
+            "/accounts/export-text",
+            json={"format": "sub2api_json", "platform": "chatgpt", "account_ids": [account_id]},
+        ).json()
+        payload = json.loads(body["content"])
+
+        self.assertEqual(payload["platform"], "openai")
+        self.assertEqual(payload["credentials"]["refresh_token"], "rt-1")
+        self.assertEqual(payload["group_ids"], [2])
+
+    def test_target_specific_json_rejects_multiple_accounts(self):
+        ids = [self._id_of("plain@example.com"), self._id_of("bound@example.com")]
+
+        response = self.client.post(
+            "/accounts/export-text",
+            json={"format": "cpa_json", "platform": "chatgpt", "account_ids": ids},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("每次只能导出 1 个账号", response.json()["detail"])
 
     def test_unknown_format_is_a_400(self):
         response = self.client.post(

@@ -27,6 +27,8 @@ from api.payments import router as payments_router
 from api.inspection import router as inspection_router
 from api.sms_stock import router as sms_stock_router
 from api.chatgpt_web_pool import router as chatgpt_web_pool_router
+from api.team import router as team_router
+from api.dashboard import router as dashboard_router
 
 EXPECTED_CONDA_ENV = os.getenv("APP_CONDA_ENV", "any-auto-register")
 
@@ -182,6 +184,8 @@ app.include_router(payments_router, prefix="/api")
 app.include_router(inspection_router, prefix="/api")
 app.include_router(sms_stock_router, prefix="/api")
 app.include_router(chatgpt_web_pool_router, prefix="/api")
+app.include_router(team_router, prefix="/api")
+app.include_router(dashboard_router, prefix="/api")
 # 隐私邮箱的免登录邮件页，不带 /api 前缀就绕开了鉴权中间件
 app.include_router(shared_mail_router)
 

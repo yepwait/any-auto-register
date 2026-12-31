@@ -551,6 +551,45 @@ class PhoneCallbackControllerTests(unittest.TestCase):
 
         self.assertEqual(controller._resolve_country_candidates(provider), ["16", "52"])
 
+    def test_rejected_country_moves_behind_other_candidates(self):
+        controller = self._controller(
+            {"sms_allowed_countries": "33,4,52,78"}, auto_select_country=True
+        )
+        controller.activation = SmsActivation(
+            activation_id="1", phone_number="+573001234567", country="33"
+        )
+        controller.mark_country_rejected()
+        provider = mock.Mock(spec=SmsActivateProvider)
+        provider.get_top_countries.return_value = [
+            {"country": "33", "price": 0.05},
+            {"country": "4", "price": 0.06},
+            {"country": "52", "price": 0.2},
+            {"country": "78", "price": 0.5},
+        ]
+
+        candidates = controller._resolve_country_candidates(provider)
+
+        self.assertEqual(candidates, ["4", "52", "78", "33"])
+
+    def test_rejected_countries_reset_after_all_are_tried(self):
+        controller = self._controller(
+            {"sms_allowed_countries": "33,52"}, auto_select_country=True
+        )
+        provider = mock.Mock(spec=SmsActivateProvider)
+        provider.get_top_countries.return_value = [
+            {"country": "33", "price": 0.05},
+            {"country": "52", "price": 0.2},
+        ]
+        for country in ("33", "52"):
+            controller.activation = SmsActivation(
+                activation_id=country, phone_number="+10000000000", country=country
+            )
+            controller.mark_country_rejected()
+
+        candidates = controller._resolve_country_candidates(provider)
+
+        self.assertEqual(candidates, ["33", "52"])
+
     def test_auto_selection_without_allow_list_uses_best_country(self):
         controller = self._controller(
             {"sms_auto_min_stock": "50", "sms_auto_max_price": "1.0"},

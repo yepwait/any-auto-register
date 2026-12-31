@@ -4,6 +4,7 @@ from unittest import mock
 
 from core.base_mailbox import (
     MailboxAccount,
+    OutlookGraphMailboxBackend,
     OutlookImapMailboxBackend,
     OutlookMailbox,
     create_mailbox,
@@ -120,6 +121,42 @@ class OutlookMailboxOAuthTests(unittest.TestCase):
 
         self.assertIsInstance(mailbox, OutlookMailbox)
         self.assertEqual(mailbox._backend_name, "graph")
+
+    def test_graph_wait_for_code_skips_message_older_than_otp_request(self):
+        mailbox = OutlookMailbox(backend="graph")
+        mailbox._graph_folder_names = ["inbox"]
+        account = MailboxAccount(
+            email="demo@outlook.com",
+            extra={"_oauth_backend_capability": "graph"},
+        )
+        messages = [
+            {
+                "id": "old",
+                "subject": "Weekly newsletter",
+                "bodyPreview": "promo code 111111",
+                "receivedDateTime": "2026-08-27T03:00:00Z",
+            },
+            {
+                "id": "new",
+                "subject": "Your ChatGPT verification code",
+                "bodyPreview": "Your verification code is 222222",
+                "receivedDateTime": "2026-08-27T05:00:00Z",
+            },
+        ]
+
+        with mock.patch.object(
+            mailbox, "_get_oauth_access_token", return_value="token"
+        ), mock.patch.object(
+            mailbox, "_graph_list_messages", return_value=messages
+        ):
+            code = OutlookGraphMailboxBackend(mailbox).wait_for_code(
+                account,
+                timeout=1,
+                before_ids=set(),
+                otp_sent_at=1787803200,
+            )
+
+        self.assertEqual(code, "222222")
 
     @mock.patch("imaplib.IMAP4_SSL", side_effect=OSError("connection refused"))
     def test_imap_login_error_keeps_host_and_auth_method(self, _imap_ssl):

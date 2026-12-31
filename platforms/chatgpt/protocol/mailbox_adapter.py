@@ -46,6 +46,7 @@ class MailboxProviderAdapter(MailProvider):
         self._account: Optional[MailboxAccount] = None
         self._before_ids: set = set()
         self._attempted_codes: set[str] = set()
+        self._primed = False
         self._dead = False
         self._otp_timeout = otp_timeout
         self.kind = kind
@@ -78,10 +79,17 @@ class MailboxProviderAdapter(MailProvider):
             # 邮箱实现自己会带 [微软邮箱] 这类前缀，这里不要再包一层
             self._mailbox._log_fn = log_fn
 
+    def preflight(self) -> None:
+        check = getattr(self._mailbox, "preflight", None)
+        if self._account is None and callable(check):
+            check()
+
     def create_mailbox(self) -> str:
         account = self._mailbox.get_email()
         self._account = account
+        self._primed = False
         self.prime()
+        self._primed = False
 
         address = self._fixed_email or str(getattr(account, "email", "") or "").strip()
         if not address:
@@ -95,15 +103,23 @@ class MailboxProviderAdapter(MailProvider):
         基线，否则上一段收到的码还在"新邮件"里，会被当成本轮的码用。拿不到 id
         就靠 ``issued_after`` 时间窗兜底。
         """
+        if self._primed:
+            return
         get_current_ids = getattr(self._mailbox, "get_current_ids", None)
-        if not callable(get_current_ids) or self._account is None:
+        if self._account is None:
             self._before_ids = set()
+            return
+        if not callable(get_current_ids):
+            self._before_ids = set()
+            self._primed = True
             return
         try:
             self._before_ids = set(get_current_ids(self._account) or [])
         except Exception as exc:
             logger.debug("[%s] 读取邮箱已有邮件 id 失败，按空集合处理: %s", self.kind, exc)
             self._before_ids = set()
+            return
+        self._primed = True
 
     def wait_for_otp(
         self,
@@ -113,6 +129,7 @@ class MailboxProviderAdapter(MailProvider):
     ) -> str:
         if self._account is None:
             raise RuntimeError("邮箱尚未创建，无法等待验证码")
+        self._primed = False
         code = self._mailbox.wait_for_code(
             self._account,
             keyword="",
@@ -127,11 +144,39 @@ class MailboxProviderAdapter(MailProvider):
         self._attempted_codes.add(str(code).strip())
         return code
 
+    def peek_otp(
+        self,
+        email_addr: str,
+        issued_after: Optional[float] = None,
+        wait: float = 0.0,
+    ) -> Optional[str]:
+        if self._account is None:
+            return None
+        self._primed = False
+        peek_latest = getattr(self._mailbox, "peek_latest_code", None)
+        if not callable(peek_latest):
+            return None
+        try:
+            code = peek_latest(
+                self._account,
+                issued_after=issued_after,
+                timeout=max(1, int(wait or 1)),
+            )
+        except TimeoutError:
+            return None
+        cleaned = str(code or "").strip()
+        return cleaned or None
+
     def mark_dead(self, reason: str = "") -> None:
         if not self.pooled:
             return
         self._dead = True
-        logger.warning("[%s] 邮箱被协议层判废: %s", self.kind, reason or "未说明原因")
+        clean_reason = str(reason or "").strip()
+        if self._account is not None:
+            quarantine = getattr(self._mailbox, "quarantine_account", None)
+            if callable(quarantine):
+                quarantine(self._account, reason=clean_reason)
+        logger.warning("[%s] 邮箱被协议层判废: %s", self.kind, clean_reason or "未说明原因")
 
     def _resolve_timeout(self, requested: int) -> int:
         if self._otp_timeout and self._otp_timeout > 0:

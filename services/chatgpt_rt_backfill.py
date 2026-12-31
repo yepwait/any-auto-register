@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable, Optional
 from sqlmodel import Session
 
 from core.db import AccountModel
+from core.proxy_utils import redact_url_credentials
 from platforms.chatgpt.rt_backfill import BackfillResult, RefreshTokenBackfiller
 from services.chatgpt_account_selection import select_chatgpt_accounts
 from services.chatgpt_account_state import (
@@ -44,6 +45,9 @@ def select_backfill_targets(
     status: str = "",
     plus_status: str = "",
     sms_verified: str = "",
+    two_factor_status: str = "",
+    quality_status: str = "",
+    cleanup_status: str = "",
     only_missing_rt: bool = True,
 ) -> tuple[list[AccountModel], list[int]]:
     """挑出要补 RT 的号，返回 ``(账号列表, 找不到的 id)``。
@@ -59,6 +63,9 @@ def select_backfill_targets(
         status=status,
         plus_status=plus_status,
         sms_verified=sms_verified,
+        two_factor_status=two_factor_status,
+        quality_status=quality_status,
+        cleanup_status=cleanup_status,
         keep=account_missing_rt if only_missing_rt else None,
     )
 
@@ -98,6 +105,7 @@ def backfill_account_data(
         log_fn=log,
         task_control=task_control,
         attempt_id=attempt_id,
+        prime=False,
     )
     if mail_provider is None:
         if allow_login:
@@ -143,9 +151,9 @@ def build_extra_patch(result: BackfillResult) -> dict[str, Any]:
     patch["chatgpt_rt_backfill"] = {
         "ok": result.success,
         "strategy": result.strategy,
-        "message": result.summary(),
+        "message": redact_url_credentials(result.summary()),
         "attempts": [
-            {"strategy": item.strategy, "ok": item.ok, "message": item.message}
+            {"strategy": item.strategy, "ok": item.ok, "message": redact_url_credentials(item.message)}
             for item in result.attempts
         ],
         "at": datetime.now(timezone.utc).isoformat(),
@@ -166,6 +174,8 @@ def apply_backfill_result(
     from services.chatgpt_account_purpose import web_access_token, mark_web_credentials_changed
     previous_token = web_access_token(extra, model.token)
     extra.update(patch)
+    if result.success and not result.account_deleted:
+        extra.pop("chatgpt_local", None)
     mark_web_credentials_changed(extra, previous_token, web_access_token(extra, model.token))
     model.set_extra(extra)
     if patch.get("access_token"):

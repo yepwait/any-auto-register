@@ -136,6 +136,27 @@ def test_evicted_durable_tail_has_complete_absolute_pagination(storage):
     assert [line.rsplit(" ", 1)[-1] for line in paged_lines(task_id)] == expected
 
 
+def test_web_parent_keeps_summaries_and_child_keeps_details_across_flush(storage):
+    engine, store = storage
+    parent = create_task(store, "parent", source="chatgpt_web_pool")
+    child = create_task(store, "child", source="chatgpt_web_pool_register", meta={"parent_task_id": parent})
+    tasks._log(parent, "[Web 注册子任务] child")
+    tasks._log(child, "detail")
+    tasks._log(child, "[WARN] warning")
+    tasks._log(child, "[FAIL] failure")
+    tasks._log(parent, "[Web 号池结束] end")
+    def assert_logs():
+        assert [line.split()[-1] for line in paged_lines(parent)] == ["child", "warning", "failure", "end"]
+        assert [line.split()[-1] for line in paged_lines(child)] == ["detail", "warning", "failure"]
+    assert_logs()
+    tasks.flush_task_persistence()
+    store.remove(child)
+    store.remove(parent)
+    assert_logs()
+    with Session(engine) as session:
+        assert len(session.exec(select(TaskRunLogModel)).all()) == 7
+
+
 def test_pending_eviction_does_not_skip_lines_before_writer_tick(storage):
     engine, store = storage
     task_id = create_task(store)
@@ -301,6 +322,27 @@ def test_failed_append_commit_preserves_buffer_and_retry_is_exactly_once(storage
     assert len(persisted) == 1
     assert persisted[0].sequence == 0
     assert tasks._log_pending_bytes == 0
+
+
+def test_append_during_snapshot_write_stays_dirty_even_when_timestamps_match(storage, monkeypatch):
+    engine, store = storage
+    task_id = create_task(store)
+    tasks._log(task_id, "before")
+    updated_at = store.snapshot(task_id)["updated_at"]
+    original = tasks._upsert_task_run
+    def append_during_write(snapshot):
+        tasks._log(task_id, "during")
+        original(snapshot)
+    with monkeypatch.context() as patch:
+        patch.setattr("core.task_runtime.time.time", lambda: updated_at)
+        patch.setattr(tasks, "_upsert_task_run", append_during_write)
+        tasks._persist_task_snapshot(task_id)
+    assert task_id in tasks._dirty_task_ids
+    assert len(tasks._pending_log_lines) == 1
+    tasks.flush_task_persistence()
+    assert task_id not in tasks._dirty_task_ids
+    with Session(engine) as session:
+        assert session.get(TaskRunModel, task_id).log_count == 2
 
 
 def test_batch_finish_flushes_every_accepted_log_before_return(storage, monkeypatch):

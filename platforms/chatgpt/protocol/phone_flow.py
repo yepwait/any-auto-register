@@ -548,6 +548,10 @@ class PhoneRegisterMixin:
                 last_err = exc.cause
                 logger.warning("[手机注册] 号 %s 不可用，换下一个: %s", phone, str(exc.cause)[:200])
                 try:
+                    ctrl.mark_country_rejected()
+                except Exception:
+                    pass
+                try:
                     ctrl.mark_send_failed(str(exc.cause))
                 except Exception:
                     pass

@@ -14,11 +14,13 @@ import time
 from typing import Any
 
 from core.config_store import config_store
+from core.db import retry_sqlite_locked
 
 STATE_KEY = "chatgpt_web_pool_trigger_state"
 SECRET_KEY = "chatgpt_web_pool_trigger_secret"
 MIN_CHECK_INTERVAL = 5.0
 BUSY_RETRY_SECONDS = 5.0
+NON_RETRYABLE_COOLDOWN = 300
 MAX_RETRY_RUNS = 3
 MAX_RECENT_EVENTS = 128
 EVENT_TTL_SECONDS = 600
@@ -78,7 +80,7 @@ def _load() -> dict[str, Any]:
 
 
 def _save(state: dict[str, Any]) -> None:
-    config_store.set_many({STATE_KEY: json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+    retry_sqlite_locked(config_store.set_many, {STATE_KEY: json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
 
 
 def status() -> dict[str, Any]:
@@ -130,8 +132,10 @@ def accept(settings, *, event_id: str = "", now: float | None = None) -> dict[st
             # bounded retry series, never events within the cooldown window.
             if state["failure_runs"] >= MAX_RETRY_RUNS and now >= state["next_attempt_at"]:
                 state["failure_runs"] = 0
-            state["status"] = "pending" if now >= state["next_attempt_at"] else "cooldown"
-            state["reason"] = "实时通知已保存，等待额度复核"
+            if now >= state["next_attempt_at"]:
+                state.update(status="pending", reason="实时通知已保存，等待额度复核")
+            elif state["status"] != "paused":
+                state["status"] = "cooldown"
         if digest:
             recent.append({"digest": digest, "at": now})
         state["recent_events"] = recent[-MAX_RECENT_EVENTS:]
@@ -193,9 +197,38 @@ def recover(task_id: str) -> None:
         _save(state)
 
 
+def pause_after_registration_error(settings, reason: str) -> None:
+    """Apply a manual or scheduled run's failure to the matching webhook queue."""
+    with lock:
+        state = _load()
+        fingerprint = settings_fingerprint(settings)
+        if state["active_task_id"] or state["fingerprint"] not in ("", fingerprint):
+            return
+        now = time.time()
+        state.update(fingerprint=fingerprint, pending=False, status="paused", failure_runs=0,
+                     refill_latched=False, last_finished_at=now, reason=reason[:240],
+                     next_attempt_at=max(state["next_attempt_at"], now + NON_RETRYABLE_COOLDOWN))
+        _save(state)
+
+
+def resume_after_target_reached(settings) -> None:
+    with lock:
+        state = _load()
+        if state["status"] != "paused" or state["active_task_id"]:
+            return
+        if state["fingerprint"] not in ("", settings_fingerprint(settings)):
+            return
+        state.update(status="pending" if state["pending"] else "idle", next_attempt_at=0.0,
+                     reason="号池已达标，实时通知已恢复", failure_runs=0, refill_latched=False)
+        _save(state)
+        if state["pending"]:
+            wake()
+
+
 def complete(task_id: str, *, reached: bool, stopped: bool = False,
              retry: bool = False, failed: bool = False, reason: str = "",
-             budget_exhausted: bool = False, refill_latched: bool = False, blocked: bool = False) -> None:
+             budget_exhausted: bool = False, refill_latched: bool = False, blocked: bool = False,
+             non_retryable: bool = False) -> None:
     with lock:
         state = _load()
         if state["active_task_id"] != task_id:
@@ -205,11 +238,10 @@ def complete(task_id: str, *, reached: bool, stopped: bool = False,
         if stopped:
             state.update(pending=False, status="paused", refill_latched=False,
                          next_attempt_at=now + 30)
-        elif blocked:
-            # Unknown quota is not a failed registration. Do not immediately
-            # self-retry a decision that needs new remote data or user policy.
+        elif blocked or non_retryable:
+            cooldown = NON_RETRYABLE_COOLDOWN if non_retryable else 30
             state.update(pending=False, status="paused", failure_runs=0,
-                         refill_latched=False, next_attempt_at=now + 30)
+                         refill_latched=False, next_attempt_at=now + cooldown)
         elif reached:
             state.update(failure_runs=0, refill_latched=False,
                          status="pending" if state["pending"] else "idle")

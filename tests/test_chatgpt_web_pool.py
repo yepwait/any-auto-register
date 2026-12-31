@@ -87,9 +87,12 @@ def run(config=None, register=None, control=None, should_continue=None):
 
 def test_config_default_off_and_secret_not_public():
     assert not service.WebPoolSettings.from_store().enabled
+    assert service.WebPoolSettings().bind_2fa is True
     value = settings()
     service.save_settings(value)
     assert service.WebPoolSettings.from_store() == value
+    assert service.WebPoolSettings.from_store().bind_2fa is True
+    assert value.public_dict()["bind_2fa"] is True
     assert "test-admin-secret" not in str(value.public_dict())
     assert "test-admin-secret" not in repr(value)
     assert value.public_dict()["admin_token_configured"]
@@ -423,7 +426,10 @@ def test_active_tasks_exclude_duplicate_and_conflicting_runs():
     assert _has_active_inspection_task()
 
 
-def test_register_child_forces_no_sms_rt_and_skips_global_upload(monkeypatch):
+@pytest.mark.parametrize("bind_2fa,expected", [(True, "1"), (False, "0")])
+def test_register_child_forces_no_sms_rt_and_skips_global_upload(
+    monkeypatch, bind_2fa, expected
+):
     configs = []
     class Platform:
         def __init__(self, config, mailbox):
@@ -436,13 +442,15 @@ def test_register_child_forces_no_sms_rt_and_skips_global_upload(monkeypatch):
     monkeypatch.setattr("core.registry.get", lambda _: Platform)
     monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda **_: SimpleNamespace())
     parent = tasks._task_store.create("parent", platform="chatgpt", total=1, source=service.SOURCE)
-    row_id = api._register_one("parent", settings(), parent.control)
+    row_id = api._register_one(
+        "parent", settings(bind_2fa=bind_2fa), parent.control
+    )
     assert row_id
     assert configs[0]["sms_enabled"] == "0"
     assert configs[0]["chatgpt_register_flow"] == "email"
     assert configs[0]["chatgpt_registration_mode"] == "access_token_only"
     assert configs[0]["chatgpt_require_rt_ready"] == "0"
-    assert configs[0]["chatgpt_bind_2fa"] == "0"
+    assert configs[0]["chatgpt_bind_2fa"] == expected
     tasks._auto_upload_integrations.assert_not_called()
     fields = tasks._load_account_fields(row_id)
     assert fields["extra"]["account_purpose"] == WEB_POOL_PURPOSE

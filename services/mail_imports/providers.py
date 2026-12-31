@@ -5,18 +5,19 @@ import string
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
+from sqlalchemy import case, func, or_
 from sqlmodel import Session, select
 
 from core.base_mailbox import OutlookMailbox
 from core.applemail_pool import (
     load_applemail_pool_records,
-    load_applemail_pool_snapshot,
     save_applemail_pool_json,
 )
 from core.config_store import config_store
 from core.db import AccountModel, OutlookAccountModel, engine
 
 from .base import BaseMailImportStrategy
+from .import_source import resolve_pool_account_type
 from .microsoft_import_rules import (
     ACCOUNT_TYPE_MICROSOFT_OAUTH,
     AutoDetectRowParser,
@@ -33,6 +34,7 @@ from .schemas import (
     MailImportExecuteRequest,
     MailImportDeleteRequest,
     MailImportProviderDescriptor,
+    MailImportPoolStats,
     MailImportResponse,
     MailImportSnapshot,
     MailImportSnapshotItem,
@@ -103,45 +105,47 @@ class AppleMailImportStrategy(BaseMailImportStrategy):
         )
 
     def get_snapshot(self, request: MailImportSnapshotRequest) -> MailImportSnapshot:
+        if request.source not in {"", "applemail"}:
+            raise ValueError("AppleMail 邮箱池不支持该导入类型")
         pool_dir = str(
             request.pool_dir or config_store.get("applemail_pool_dir", "mail")
         ).strip() or "mail"
         pool_file = str(
             request.pool_file or config_store.get("applemail_pool_file", "")
         ).strip()
+        usage_note = (
+            "仅统计当前池文件的记录（重复地址按记录计数）。已注册按所有平台账号匹配，"
+            "未注册不代表未领取；AppleMail 会循环复用邮箱，不记录领取中、失败或禁用状态。"
+        )
         try:
-            snapshot = load_applemail_pool_snapshot(
-                pool_file=pool_file,
-                pool_dir=pool_dir,
-                preview_limit=request.preview_limit,
+            path, records = load_applemail_pool_records(pool_file=pool_file, pool_dir=pool_dir)
+        except (OSError, ValueError, RuntimeError):
+            # 读取失败不能伪装成真实空池，也不回显可能含凭证的解析异常。
+            return MailImportSnapshot(
+                type="applemail", source=request.source, label=self.descriptor.label,
+                count=0, filename=pool_file, pool_dir=pool_dir, usage_note=usage_note,
+                error="无法读取 AppleMail 邮箱池，请检查目录、文件名、文件格式和读取权限。",
             )
-        except Exception:
-            snapshot = {
-                "filename": pool_file,
-                "path": "",
-                "count": 0,
-                "items": [],
-                "truncated": False,
-            }
 
+        with Session(engine) as session:
+            registered_emails = set(session.exec(select(func.lower(AccountModel.email))).all())
+        used = sum(record["email"].lower() in registered_emails for record in records)
         items = [
             MailImportSnapshotItem(
-                index=int(item.get("index") or 0),
-                email=str(item.get("email") or ""),
-                mailbox=str(item.get("mailbox") or "INBOX"),
+                index=idx,
+                email=record["email"],
+                mailbox=record.get("mailbox") or "INBOX",
+                status="used" if record["email"].lower() in registered_emails else "available",
             )
-            for item in snapshot.get("items", [])
+            for idx, record in enumerate(records[:request.preview_limit], start=1)
         ]
-
         return MailImportSnapshot(
-            type="applemail",
-            label=self.descriptor.label,
-            count=int(snapshot.get("count") or 0),
-            items=items,
-            truncated=bool(snapshot.get("truncated")),
-            filename=str(snapshot.get("filename") or ""),
-            path=str(snapshot.get("path") or ""),
-            pool_dir=pool_dir,
+            type="applemail", source=request.source, label=self.descriptor.label,
+            count=len(records),
+            stats=MailImportPoolStats(total=len(records), used=used, available=len(records) - used),
+            usage_note=usage_note,
+            items=items, truncated=len(records) > request.preview_limit,
+            filename=path.name, path=str(path), pool_dir=pool_dir,
         )
 
     def execute(self, request: MailImportExecuteRequest) -> MailImportResponse:
@@ -388,39 +392,66 @@ class MicrosoftMailImportStrategy(BaseMailImportStrategy):
         )
 
     def get_snapshot(self, request: MailImportSnapshotRequest) -> MailImportSnapshot:
+        if request.source == "applemail":
+            raise ValueError("微软邮箱池不支持 AppleMail 导入类型")
+        pool = OutlookAccountModel
+        normalized_type = func.lower(func.trim(func.coalesce(pool.account_type, "")))
+        account_type = case((normalized_type == "", "microsoft_oauth"), else_=normalized_type)
+        filters = []
+        wanted_type = resolve_pool_account_type(request.source)
+        if wanted_type:
+            filters.append(account_type == wanted_type)
+        if request.source in {"outlook", "hotmail"}:
+            # 只影响展示，不改变注册时 Outlook / Hotmail 共用 OAuth 池的规则。
+            domain = func.lower(func.substr(pool.email, func.instr(pool.email, "@") + 1))
+            filters.append(domain.like(f"{request.source}.%"))
+
+        registered = select(func.lower(AccountModel.email))
+        is_used = or_(pool.status == "used", func.lower(pool.email).in_(registered))
+        category = case(
+            (is_used, "used"),
+            (pool.enabled.is_not(True), "disabled"),
+            (or_(pool.status.in_(["available", ""]), pool.status.is_(None)), "available"),
+            (pool.status == "in_use", "in_use"),
+            (pool.status == "failed", "failed"),
+            else_="other",
+        )
+        # 聚合全量记录，仅预览查询有 LIMIT；不把邮箱凭证加载或返回给统计界面。
         with Session(engine) as session:
-            accounts = session.exec(
-                select(OutlookAccountModel).order_by(OutlookAccountModel.id)
+            counts = dict(session.exec(
+                select(category, func.count()).select_from(pool).where(*filters).group_by(category)
+            ).all())
+            preview = session.exec(
+                select(
+                    pool.email, pool.enabled, pool.status, account_type.label("account_type"),
+                    category.label("category"),
+                    ((account_type == "microsoft_oauth") & (pool.client_id != "") & (pool.refresh_token != "")).label("has_oauth"),
+                ).where(*filters).order_by(pool.id).limit(request.preview_limit)
             ).all()
 
-        limit = max(int(request.preview_limit or 0), 0)
-        preview = accounts[:limit] if limit else []
+        stats = MailImportPoolStats(
+            total=sum(counts.values()),
+            **{key: counts.get(key, 0) for key in ("used", "available", "in_use", "failed", "disabled", "other")},
+        )
         items = [
             MailImportSnapshotItem(
-                index=idx,
-                email=account.email,
-                enabled=bool(account.enabled),
-                status=str(getattr(account, "status", "available") or "available"),
-                has_oauth=bool(
-                    str(getattr(account, "account_type", ACCOUNT_TYPE_MICROSOFT_OAUTH) or ACCOUNT_TYPE_MICROSOFT_OAUTH)
-                    == ACCOUNT_TYPE_MICROSOFT_OAUTH
-                    and account.client_id
-                    and account.refresh_token
-                ),
-                account_type=str(
-                    getattr(account, "account_type", ACCOUNT_TYPE_MICROSOFT_OAUTH)
-                    or ACCOUNT_TYPE_MICROSOFT_OAUTH
-                ),
+                index=idx, email=row.email, enabled=bool(row.enabled),
+                status="used" if row.category == "used" else (row.status or "available"),
+                has_oauth=bool(row.has_oauth), account_type=row.account_type,
             )
-            for idx, account in enumerate(preview, start=1)
+            for idx, row in enumerate(preview, start=1)
         ]
-
+        usage_note = (
+            "统计当前保留的全部池记录，不受预览条数限制。已使用包含标记已用或在任意平台"
+            "已有账号的地址；其余先计禁用，再按可用、使用中、失败及其他状态分类，各项不重复。"
+            "剩余可用仅表示满足本地取号条件，不代表实时收信健康度，也不是历史尝试次数。"
+        )
+        if request.source in {"outlook", "hotmail"}:
+            usage_note += "当前按邮箱域名筛选展示；实际注册时 Outlook / Hotmail 共用整个 OAuth 号池。"
         return MailImportSnapshot(
-            type="microsoft",
-            label=self.descriptor.label,
-            count=len(accounts),
-            items=items,
-            truncated=len(accounts) > limit if limit > 0 else len(accounts) > 0,
+            type="microsoft", source=request.source, label=self.descriptor.label,
+            count=stats.total, stats=stats, usage_note=usage_note,
+            items=items, truncated=stats.total > request.preview_limit,
         )
 
     def execute(self, request: MailImportExecuteRequest) -> MailImportResponse:

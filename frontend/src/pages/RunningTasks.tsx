@@ -7,20 +7,22 @@ import {
   Col,
   Drawer,
   Empty,
-  message,
-  Popconfirm,
   Pagination,
+  Popconfirm,
   Progress,
   Row,
   Space,
   Table,
+  Tabs,
   Tag,
   Tooltip,
   Typography,
+  message,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
-import { DeleteOutlined, FileTextOutlined, ReloadOutlined } from '@ant-design/icons'
-import { AdminPageHeader } from '@/components/admin/AdminPage'
+import { DeleteOutlined, FileTextOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import { useNavigate } from 'react-router-dom'
+import { AdminPageHeader, MetricCard } from '@/components/admin/AdminPage'
 import { getPlatformColor, getPlatformLabel } from '@/lib/platforms'
 import { apiFetch } from '@/lib/utils'
 import { TaskLogPanel } from '@/components/TaskLogPanel'
@@ -31,12 +33,15 @@ const { Text } = Typography
 
 type Counter = number | null | undefined
 
+type TaskView = 'active' | 'finished'
+
 interface TaskSnapshot {
   id: string
   platform: string
   source: string
   kind?: string
-  meta?: { kind?: string; attempt_limit_unlimited?: boolean; outcome?: string; settings?: { max_attempts_per_run?: number } }
+  meta?: { kind?: string; attempt_limit_unlimited?: boolean; outcome?: string; non_retryable?: boolean;
+    reason?: string; fatal_reason?: string; child_task_ids?: string[]; settings?: { max_attempts_per_run?: number } }
   status: 'pending' | 'running' | 'done' | 'failed' | 'stopped'
   total?: number | null
   registered?: number | null
@@ -67,23 +72,29 @@ const SOURCE_LABELS: Record<string, string> = {
   schedule: '定时注册',
   backfill_rt: '补 RT',
   bind_2fa: '绑定 2FA',
+  rotate_2fa: '换绑 2FA',
+  chatgpt_login: '登录获取凭证',
   payment: '支付',
   inspection: 'Codex／RT 巡检',
   sms_stock: '接码自动补库',
   sms_stock_register: '补库注册子任务',
   chatgpt_web_pool: 'Web 池巡检',
   chatgpt_web_pool_register: 'Web 池邮箱注册子任务',
+  ccfp_check: 'CCFP 降智检测',
 }
 
 const LOG_KINDS: Record<string, TaskKind> = {
   backfill_rt: 'backfill_rt',
   bind_2fa: 'bind_2fa',
+  rotate_2fa: 'rotate_2fa',
+  chatgpt_login: 'chatgpt_login',
   payment: 'payment',
   inspection: 'inspection',
   sms_stock: 'sms_stock',
   sms_stock_register: 'register',
   chatgpt_web_pool: 'chatgpt_web_pool',
   chatgpt_web_pool_register: 'chatgpt_web_pool_register',
+  ccfp_check: 'ccfp_check',
 }
 
 const STATUS_CONFIG: Record<string, { color: 'default' | 'processing' | 'error' | 'warning'; label: string }> = {
@@ -104,6 +115,13 @@ function countText(value: Counter): string {
   return count === null ? '未知' : count.toLocaleString('zh-CN')
 }
 
+function sumTaskCounter(tasks: TaskSnapshot[], field: 'success' | 'error_count'): number | null {
+  return tasks.reduce<number | null>((sum, task) => {
+    const count = validCount(task[field])
+    return sum === null || count === null ? null : sum + count
+  }, 0)
+}
+
 function taskSource(task: TaskSnapshot): string {
   const kind = task.kind || task.meta?.kind || ''
   return SOURCE_LABELS[kind] || SOURCE_LABELS[task.source] || kind || task.source || '后台任务'
@@ -115,9 +133,17 @@ function taskTotalText(task: TaskSnapshot) {
 }
 
 function taskStatus(task: TaskSnapshot) {
+  if (task.meta?.outcome === 'non_retryable' || task.meta?.non_retryable) {
+    return <Tooltip title={task.meta.reason || task.meta.fatal_reason}><Badge status="warning" text="不可重试" /></Tooltip>
+  }
   if (task.meta?.outcome === 'quota_unknown') return <Badge status="warning" text="额度未知，未继续" />
   const cfg = STATUS_CONFIG[task.status] || { color: 'default' as const, label: task.status }
   return <Badge status={cfg.color} text={cfg.label} />
+}
+
+function taskLogKind(task: TaskSnapshot): TaskKind {
+  const kind = task.kind || task.meta?.kind || ''
+  return LOG_KINDS[kind] || LOG_KINDS[task.source] || 'register'
 }
 
 function toUnixSeconds(value: unknown): number | null {
@@ -168,7 +194,21 @@ function TaskResult({ task }: { task: TaskSnapshot }) {
   </div>
 }
 
-function ActiveTaskList({ tasks, onOpenLog }: { tasks: TaskSnapshot[]; onOpenLog: (task: TaskSnapshot) => void }) {
+function ActiveTaskList({
+  tasks,
+  selectedId,
+  onSelect,
+  loading,
+  hasLoaded,
+  total,
+}: {
+  tasks: TaskSnapshot[]
+  selectedId: string | null
+  onSelect: (taskId: string) => void
+  loading: boolean
+  hasLoaded: boolean
+  total: number | null
+}) {
   const [now, setNow] = useState(() => Date.now() / 1000)
   const hasTasks = tasks.length > 0
 
@@ -189,52 +229,83 @@ function ActiveTaskList({ tasks, onOpenLog }: { tasks: TaskSnapshot[]; onOpenLog
     }
   }, [hasTasks])
 
-  return <Row gutter={[16, 16]}>
-    {tasks.map(task => {
-      const percent = taskPercent(task)
-      return <Col xs={24} xl={12} key={task.id}>
-        <Card className="admin-panel" style={{ height: '100%' }}>
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
-              <Space direction="vertical" size={8}>
-                <Text strong style={{ fontSize: 16 }}>{taskSource(task)}</Text>
-                <Space wrap size={8}>
-                  <Tag color={getPlatformColor(task.platform)} style={{ margin: 0 }}>{getPlatformLabel(task.platform)}</Tag>
-                  {taskStatus(task)}
-                  {task.control?.stop_requested ? <Tag color="warning" style={{ margin: 0 }}>停止中</Tag> : null}
-                </Space>
+  return <Card
+    className="admin-panel"
+    title={<Space size={8}><span>活动任务</span><Tag color={total !== null && total > 0 ? 'processing' : 'default'}>{countText(total)}</Tag></Space>}
+    loading={loading && !hasLoaded}
+  >
+    {tasks.length > 0 ? <Space direction="vertical" size={10} style={{ width: '100%' }}>
+      {tasks.map(task => {
+        const percent = taskPercent(task)
+        const selected = task.id === selectedId
+        return <div
+          key={task.id}
+          role="button"
+          tabIndex={0}
+          aria-pressed={selected}
+          onClick={() => onSelect(task.id)}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onSelect(task.id)
+            }
+          }}
+          style={{
+            border: `1px solid ${selected ? 'var(--accent)' : 'var(--border)'}`,
+            background: selected ? 'var(--bg-subtle)' : 'var(--bg-container)',
+            borderRadius: 10,
+            padding: '14px 16px',
+            cursor: 'pointer',
+            outline: 'none',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+            <div style={{ minWidth: 0 }}>
+              <Space size={8} wrap>
+                <Text strong>{taskSource(task)}</Text>
+                <Tag color={getPlatformColor(task.platform)} style={{ margin: 0 }}>{getPlatformLabel(task.platform)}</Tag>
+                {taskStatus(task)}
+                {task.control?.stop_requested ? <Tag color="warning" style={{ margin: 0 }}>停止中</Tag> : null}
               </Space>
-              <Button icon={<FileTextOutlined />} onClick={() => onOpenLog(task)}>查看日志</Button>
-            </div>
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                <Text type="secondary">已处理</Text>
-                <Text strong>{countText(task.registered)} / {taskTotalText(task)}</Text>
+              <div className="admin-inline-meta" style={{ marginTop: 8, fontSize: 12 }}>
+                <span>来源 {task.source || '未知'}</span>
+                <span>已处理 {countText(task.registered)} / {taskTotalText(task)}</span>
+                <span>失败 {countText(task.error_count)}</span>
               </div>
-              {percent !== null ? <Progress percent={percent} showInfo={false} size="small" status={task.control?.stop_requested ? 'normal' : 'active'} style={{ margin: '6px 0 0' }} /> : <Text type="secondary" style={{ fontSize: 12 }}>暂无可计算进度</Text>}
             </div>
-            <TaskResult task={task} />
-            <div className="admin-inline-meta" style={{ justifyContent: 'space-between', fontSize: 12 }}>
-              <span>耗时 {formatDuration(task.created_at, now)}</span>
-              <Tooltip title={task.id}><Text type="secondary" style={{ fontSize: 12 }}>#{task.id.slice(-8)}</Text></Tooltip>
+            <Tooltip title={task.id}>
+              <Text type="secondary" style={{ flexShrink: 0, fontSize: 11 }}>#{task.id.slice(-8)}</Text>
+            </Tooltip>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 14 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              {percent !== null ? <Progress percent={percent} showInfo={false} size="small" status={task.control?.stop_requested ? 'normal' : 'active'} /> : <Text type="secondary" style={{ fontSize: 12 }}>暂无可计算进度</Text>}
             </div>
-          </Space>
-        </Card>
-      </Col>
-    })}
-  </Row>
+            <Text type="secondary" style={{ flexShrink: 0, fontSize: 11 }}>
+              {formatDuration(task.created_at, now)}
+            </Text>
+          </div>
+        </div>
+      })}
+    </Space> : hasLoaded ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前没有活动任务" /> : <Text type="secondary">活动任务状态未知</Text>}
+  </Card>
 }
 
 export default function RunningTasks() {
+  const navigate = useNavigate()
   const [activeTasks, setActiveTasks] = useState<TaskSnapshot[]>([])
   const [finishedTasks, setFinishedTasks] = useState<TaskSnapshot[]>([])
   const [activePage, setActivePage] = useState(1)
   const [activeTotal, setActiveTotal] = useState<number | null>(null)
   const [page, setPage] = useState(1)
   const [finishedTotal, setFinishedTotal] = useState<number | null>(null)
+  const [view, setView] = useState<TaskView>('active')
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const [now, setNow] = useState(() => Date.now() / 1000)
   const [loadError, setLoadError] = useState(false)
   const [hasLoaded, setHasLoaded] = useState(false)
   const [logTask, setLogTask] = useState<LogSelection | null>(null)
+  const historyTask = finishedTasks.find(task => task.id === logTask?.id)
 
   const requestTasks = useCallback(async (signal: AbortSignal) => {
     // Active work has its own query, so old completed records never push it off the page.
@@ -244,6 +315,7 @@ export default function RunningTasks() {
     ])
     return { active, finished }
   }, [activePage, page])
+
   const { loading, refresh: load, getSignal } = usePollingRequest({
     request: requestTasks,
     intervalMs: 2500,
@@ -262,10 +334,16 @@ export default function RunningTasks() {
     onError: () => setLoadError(true),
   })
 
-  const openLog = useCallback((task: TaskSnapshot) => {
-    const kind = task.kind || task.meta?.kind || ''
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const selectedTask = activeTasks.find(task => task.id === selectedTaskId) || activeTasks[0] || null
+
+  const openHistoryLog = useCallback((task: TaskSnapshot) => {
     // Keep the source kind even if polling or pagination moves this row out of view.
-    setLogTask({ id: task.id, label: taskSource(task), kind: LOG_KINDS[kind] || LOG_KINDS[task.source] || 'register' })
+    setLogTask({ id: task.id, label: taskSource(task), kind: taskLogKind(task) })
   }, [])
 
   const handleDelete = useCallback(async (taskId: string) => {
@@ -277,7 +355,6 @@ export default function RunningTasks() {
       setLogTask(current => current?.id === taskId ? null : current)
       setFinishedTasks(previous => previous.filter(task => task.id !== taskId))
       message.success('任务已删除')
-      // The page refresh deduplicates against a poll already in flight.
       await load()
     } catch {
       if (!signal.aborted) message.error('删除失败，请稍后重试')
@@ -299,50 +376,137 @@ export default function RunningTasks() {
     { title: '已处理 / 总量', key: 'progress', width: 140, render: (_, task) => <Text>{countText(task.registered)} / {taskTotalText(task)}</Text> },
     { title: '结果', key: 'result', width: 240, render: (_, task) => <TaskResult task={task} /> },
     { title: '耗时', key: 'duration', width: 110, render: (_, task) => <Text type="secondary">{formatDuration(task.created_at, task.updated_at)}</Text> },
-    { title: '开始时间', key: 'created_at', width: 175, render: (_, task) => <Text type="secondary" style={{ fontSize: 12 }}>{formatTime(task.created_at)}</Text> },
+    { title: '结束时间', key: 'updated_at', width: 175, render: (_, task) => <Text type="secondary" style={{ fontSize: 12 }}>{formatTime(task.updated_at)}</Text> },
     {
       title: '操作', key: 'actions', width: 180,
       render: (_, task) => <Space size={4}>
-        <Button size="small" type="text" icon={<FileTextOutlined />} onClick={() => openLog(task)}>日志</Button>
+        <Button size="small" type="text" icon={<FileTextOutlined />} onClick={() => openHistoryLog(task)}>日志</Button>
         <Popconfirm
           title="确认删除该任务记录？"
           okText="删除"
           cancelText="取消"
           okButtonProps={{ danger: true }}
-          onConfirm={() => handleDelete(task.id)}
+          onConfirm={() => void handleDelete(task.id)}
         >
           <Button size="small" type="text" danger icon={<DeleteOutlined />}>删除</Button>
         </Popconfirm>
       </Space>,
     },
-  ], [handleDelete, openLog])
+  ], [handleDelete, openHistoryLog])
+
+  const finishedSummaryAvailable = hasLoaded && finishedTotal !== null
+  const finishedSuccess = finishedSummaryAvailable ? sumTaskCounter(finishedTasks, 'success') : null
+  const finishedFailures = finishedSummaryAvailable ? sumTaskCounter(finishedTasks, 'error_count') : null
+  const selectedDuration = selectedTask
+    ? formatDuration(
+      selectedTask.created_at,
+      selectedTask.status === 'pending' || selectedTask.status === 'running' ? now : selectedTask.updated_at,
+    )
+    : '未知'
 
   return (
     <div className="admin-page">
       <AdminPageHeader
         title="任务运行"
         kicker="TASKS"
-        description="跟踪活动任务，按页查阅执行记录"
-        extra={<Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>}
+        description="跟踪进行中的注册、补号与巡检任务，日志实时推送"
+        extra={<Space wrap>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/register')}>新建任务</Button>
+        </Space>}
       />
 
       {loadError ? <Alert type="warning" showIcon message="任务状态暂未更新" description={hasLoaded ? '当前显示上次读取结果，请稍后刷新。' : '状态未知，请稍后刷新。'} /> : null}
 
-      <section>
-        <div className="admin-section-header" style={{ marginBottom: 12 }}>
-          <Space><h2 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>活动任务</h2><Tag color={activeTotal !== null && activeTotal > 0 ? 'processing' : 'default'}>{countText(activeTotal)}</Tag></Space>
-        </div>
-        {activeTasks.length > 0 ? <ActiveTaskList tasks={activeTasks} onOpenLog={openLog} /> : <Card className="admin-panel" loading={!hasLoaded && loading}>
-          {hasLoaded ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前没有活动任务" /> : <Text type="secondary">活动任务状态未知</Text>}
-        </Card>}
-        {activeTotal !== null && activeTotal > TASK_PAGE_SIZE ? <Pagination
-          current={activePage} total={activeTotal} pageSize={TASK_PAGE_SIZE} showSizeChanger={false}
-          onChange={setActivePage} disabled={loading} size="small" style={{ marginTop: 16 }}
-          showTotal={total => `共 ${total} 条活动任务`}
-        /> : null}
-      </section>
+      <Tabs
+        activeKey={view}
+        onChange={key => {
+          if (key === 'active' || key === 'finished') setView(key)
+        }}
+        items={[
+          {
+            key: 'active',
+            label: <Space size={8}><span>活动任务</span><Tag color={activeTotal !== null && activeTotal > 0 ? 'processing' : 'default'}>{countText(activeTotal)}</Tag></Space>,
+          },
+          {
+            key: 'finished',
+            label: <Space size={8}><span>已结束</span><Tag>{countText(finishedTotal)}</Tag></Space>,
+          },
+        ]}
+      />
 
-      <Card className="admin-panel" title={<Space>已结束记录 <Tag>{countText(finishedTotal)}</Tag></Space>}>
+      {view === 'active' ? <>
+        <Row gutter={[16, 16]} align="stretch">
+          <Col xs={24} xl={8}>
+            <ActiveTaskList
+              tasks={activeTasks}
+              selectedId={selectedTask?.id || null}
+              total={activeTotal}
+              onSelect={setSelectedTaskId}
+              loading={loading}
+              hasLoaded={hasLoaded}
+            />
+            {activeTotal !== null && activeTotal > TASK_PAGE_SIZE ? <Pagination
+              current={activePage}
+              total={activeTotal}
+              pageSize={TASK_PAGE_SIZE}
+              showSizeChanger={false}
+              onChange={setActivePage}
+              disabled={loading}
+              size="small"
+              style={{ marginTop: 16 }}
+              showTotal={total => `共 ${total} 条活动任务`}
+            /> : null}
+          </Col>
+          <Col xs={24} xl={16}>
+            <Card
+              className="admin-panel"
+              title={selectedTask ? <Space size={8} wrap>
+                <FileTextOutlined />
+                <span>任务日志</span>
+                <Tooltip title={selectedTask.id}><Text type="secondary" style={{ fontSize: 12 }}>#{selectedTask.id.slice(-8)}</Text></Tooltip>
+                {taskStatus(selectedTask)}
+              </Space> : '任务日志'}
+              extra={selectedTask ? <Text type="secondary" style={{ fontSize: 12 }}>{taskSource(selectedTask)}</Text> : null}
+              styles={{ body: { minHeight: 480 } }}
+            >
+              {selectedTask ? <TaskLogPanel
+                key={selectedTask.id}
+                taskId={selectedTask.id}
+                kind={taskLogKind(selectedTask)}
+                childTaskIds={selectedTask.meta?.child_task_ids}
+                onDone={() => void load()}
+              /> : hasLoaded ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择一个活动任务查看实时日志" /> : <Text type="secondary">日志状态未知</Text>}
+            </Card>
+          </Col>
+        </Row>
+
+        <div className="admin-metrics" style={{ marginTop: 16 }}>
+          <MetricCard
+            label="活动中"
+            value={countText(activeTotal)}
+            hint="服务端活动任务总数"
+            tone={activeTotal !== null && activeTotal > 0 ? 'success' : 'default'}
+          />
+          <MetricCard
+            label="成功（当前页）"
+            value={countText(finishedSuccess)}
+            hint="已结束记录当前页的成功数"
+            tone="accent"
+          />
+          <MetricCard
+            label="失败（当前页）"
+            value={countText(finishedFailures)}
+            hint="已结束记录当前页的失败数"
+            tone={finishedFailures !== null && finishedFailures > 0 ? 'danger' : 'default'}
+          />
+          <MetricCard
+            label="选中任务耗时"
+            value={selectedDuration}
+            hint={selectedTask ? '按当前选中任务计算' : '选择活动任务后显示'}
+          />
+        </div>
+      </> : <Card className="admin-panel" title={<Space size={8}><span>已结束记录</span><Tag>{countText(finishedTotal)}</Tag></Space>} extra={<Text type="secondary" style={{ fontSize: 12 }}>按服务端分页</Text>}>
         <Table<TaskSnapshot>
           rowKey="id"
           size="small"
@@ -354,11 +518,16 @@ export default function RunningTasks() {
           locale={{ emptyText: hasLoaded ? '暂无已结束任务' : '历史记录未知' }}
         />
         {finishedTotal !== null && finishedTotal > TASK_PAGE_SIZE ? <Pagination
-          current={page} total={finishedTotal} pageSize={TASK_PAGE_SIZE} showSizeChanger={false}
-          onChange={setPage} disabled={loading} showTotal={total => `共 ${total} 条已结束任务`}
+          current={page}
+          total={finishedTotal}
+          pageSize={TASK_PAGE_SIZE}
+          showSizeChanger={false}
+          onChange={setPage}
+          disabled={loading}
+          showTotal={total => `共 ${total} 条已结束任务`}
           style={{ marginTop: 16, display: 'flex', justifyContent: 'flex-end' }}
         /> : null}
-      </Card>
+      </Card>}
 
       <Drawer
         title={logTask ? <Space wrap><FileTextOutlined /><span>{logTask.label}日志</span><Tooltip title={logTask.id}><Text type="secondary" style={{ fontSize: 12 }}>#{logTask.id.slice(-8)}</Text></Tooltip></Space> : '任务日志'}
@@ -368,7 +537,7 @@ export default function RunningTasks() {
         destroyOnClose
         styles={{ body: { padding: 16 } }}
       >
-        {logTask ? <TaskLogPanel taskId={logTask.id} kind={logTask.kind} onDone={() => void load()} /> : null}
+        {logTask ? <TaskLogPanel taskId={logTask.id} kind={logTask.kind} childTaskIds={historyTask?.meta?.child_task_ids} onDone={() => void load()} /> : null}
       </Drawer>
     </div>
   )

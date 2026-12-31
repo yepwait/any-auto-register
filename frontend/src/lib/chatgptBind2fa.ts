@@ -1,11 +1,13 @@
 export const CHATGPT_BIND_2FA_STORAGE_KEY = 'chatgpt-bind-2fa'
 
-// 默认关：绑上之后这个号每次登录都要动态码，而密钥只在注册那一刻下发一次。
-export const DEFAULT_CHATGPT_BIND_2FA = false
+// 默认开：新号绑定 TOTP 后，密码登录仍可恢复；密钥会随账号落库。
+export const DEFAULT_CHATGPT_BIND_2FA = true
 
 export function loadChatGPTBind2fa(): boolean {
   if (typeof window === 'undefined') return DEFAULT_CHATGPT_BIND_2FA
-  return window.localStorage.getItem(CHATGPT_BIND_2FA_STORAGE_KEY) === '1'
+  const stored = window.localStorage.getItem(CHATGPT_BIND_2FA_STORAGE_KEY)
+  if (stored === null) return DEFAULT_CHATGPT_BIND_2FA
+  return stored === '1'
 }
 
 export function saveChatGPTBind2fa(enabled: boolean): void {

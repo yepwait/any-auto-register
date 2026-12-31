@@ -5,10 +5,13 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
-import { applyThemeVars } from './theme'
+import { applyThemeVars, type SkinMode } from './theme'
 
 // 登录页不在 AppContent 里，变量得在挂载前就落到 <html> 上
-applyThemeVars((localStorage.getItem('theme') as 'dark' | 'light') || 'dark')
+applyThemeVars(
+  (localStorage.getItem('theme') as 'dark' | 'light') || 'dark',
+  (localStorage.getItem('ui-skin') as SkinMode) || 'designed',
+)
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

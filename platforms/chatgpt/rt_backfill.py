@@ -25,6 +25,7 @@ from typing import Callable, Optional
 
 from core.task_runtime import TaskInterruption
 from platforms.chatgpt.protocol import AuthFlow, Config, MailProvider
+from platforms.chatgpt.protocol.auth_flow import AccountDeactivatedError
 from platforms.chatgpt.protocol_log_relay import mirror_protocol_logs
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,11 @@ _LOGIN_OVERRIDES = {
     # 只要 RT：跳过 get_auth_session 这些为了刷 session 才做的请求
     "OAUTH_REFRESH_ONLY": "1",
     "OAUTH_CODEX_RT_BEFORE_CALLBACK": "1",
+    # 补 RT 场景手里有邮箱通道；密码失效（微软 OAuth 号常见）时允许改走邮箱验证码，
+    # 不能再被“仅允许密码 + TOTP”直接锁死。普通登录流程不打开这个开关。
+    "PROTOCOL_LOGIN_ALLOW_EMAIL_OTP_FALLBACK": "1",
+    # 补 RT 只处理已有账号；探不到号时必须失败，不能顺手注册一个新号。
+    "PROTOCOL_LOGIN_NO_SIGNUP": "1",
     # 补 RT 的对象必然是已有账号，别让协议层把"这邮箱已注册"当失败
     "WEBUI_ALLOW_LOGIN": "1",
 }
@@ -193,8 +199,16 @@ class RefreshTokenBackfiller:
                 # 重登正是按停止的人想躲开的那几十秒。
                 self.log("[补RT] 收到中断请求，不再尝试后续策略")
                 raise
+            except AccountDeactivatedError as exc:
+                failure = str(exc) or exc.__class__.__name__
+                self.log(f"[补RT] {self._label(strategy)}报错: {failure}")
+                if strategy == STRATEGY_SESSION:
+                    return self._finish_account_deleted(result, strategy, failure)
             except Exception as exc:
                 failure = str(exc) or exc.__class__.__name__
+                if strategy == STRATEGY_SESSION and self._is_account_deleted_failure(failure):
+                    self.log(f"[补RT] {self._label(strategy)}报错: {failure}")
+                    return self._finish_account_deleted(result, strategy, failure)
                 self.log(f"[补RT] {self._label(strategy)}报错: {failure}")
 
             # 即使抛了异常也要看一眼手上的凭证：RT 是在链路中段换到的，末段
@@ -337,6 +351,29 @@ class RefreshTokenBackfiller:
             if not item.ok
         )
         return f"补 RT 失败（{details}）" if details else "补 RT 失败"
+
+    @staticmethod
+    def _is_account_deleted_failure(failure: str) -> bool:
+        from services.chatgpt_account_state import is_account_deactivated_message
+
+        return is_account_deactivated_message("", failure)
+
+    def _finish_account_deleted(
+        self,
+        result: BackfillResult,
+        strategy: str,
+        failure: str,
+    ) -> BackfillResult:
+        if self._active_flow is not None:
+            self._absorb(result, self._active_flow)
+        message = failure or "账号已删除或停用"
+        result.account_deleted = True
+        result.error_message = message
+        result.attempts.append(BackfillAttempt(strategy, False, message))
+        if result.refresh_token:
+            result.success = True
+            result.strategy = strategy
+        return result
 
     def _looks_deleted(self, result: BackfillResult) -> bool:
         """失败原因里读到"账号已被删除/停用"才算数。

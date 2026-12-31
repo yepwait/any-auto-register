@@ -8,7 +8,7 @@ from sqlmodel import Session, select
 
 from core.db import AccountModel, engine
 from services.external_apps import install, list_status, start, start_all, stop, stop_all, uninstall
-from services.chatgpt_account_state import filter_accounts_by_plus_status
+from services.chatgpt_account_state import filter_accounts_by_plus_status, split_filter_values
 from services.chatgpt_sync import backfill_chatgpt_account_to_cpa, get_cliproxy_sync_state
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
@@ -74,8 +74,9 @@ def backfill_integrations(body: BackfillRequest):
         else:
             return summary
 
-        if body.status:
-            q = q.where(AccountModel.status == body.status)
+        statuses = split_filter_values(body.status)
+        if statuses:
+            q = q.where(AccountModel.status.in_(statuses))
         if body.email:
             q = q.where(AccountModel.email.contains(body.email))
 
